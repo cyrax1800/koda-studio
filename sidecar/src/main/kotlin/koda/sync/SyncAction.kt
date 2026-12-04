@@ -1,9 +1,9 @@
 package koda.sync
 
 import com.android.builder.model.v2.ide.AbstractArtifact
+import com.android.builder.model.v2.ide.AndroidArtifact
 import com.android.builder.model.v2.ide.BasicArtifact
 import com.android.builder.model.v2.ide.BasicVariant
-import com.android.builder.model.v2.ide.ProjectType
 import com.android.builder.model.v2.ide.SourceProvider
 import com.android.builder.model.v2.ide.SourceSetContainer
 import com.android.builder.model.v2.ide.Variant
@@ -17,62 +17,215 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import org.gradle.tooling.BuildAction
 import org.gradle.tooling.BuildController
+import org.gradle.tooling.model.build.BuildEnvironment
 import org.gradle.tooling.model.gradle.BasicGradleProject
+import org.gradle.tooling.model.gradle.GradleBuild
 import java.io.File
+import java.util.Collections
 
-/**
- * Runs inside the Gradle daemon. Reads Android Studio's v2 models plus the init script's extras for every project
- * and returns the whole project model as one JSON string (see `src/gradle/modelTypes.ts`).
- */
+internal data class ProjectNode(
+  val modelPath: String,
+  val buildPath: String,
+  val buildRootDir: String,
+  val buildName: String,
+  val projectPath: String,
+)
+
+internal data class VariantInfo(
+  val name: String,
+  val buildType: String?,
+  val productFlavors: List<String>,
+)
+
+internal data class ProjectVariantSpec(
+  val node: ProjectNode,
+  val projectType: String?,
+  val variants: List<VariantInfo>,
+)
+
+internal data class ResolvedGraphEntry(
+  val buildId: String?,
+  val projectPath: String,
+  val variant: String,
+)
+
+internal fun parseLegacyGraphKey(key: String): Pair<String?, String> {
+  val sep = key.indexOf("@@")
+  return if (sep >= 0) key.substring(0, sep) to key.substring(sep + 2) else null to key
+}
+
+internal fun resolveProjectNode(
+  buildId: String?,
+  projectPath: String,
+  nodes: Collection<ProjectNode>,
+): ProjectNode? {
+  val byPath = nodes.filter { it.projectPath == projectPath }
+  if (byPath.isEmpty()) {
+    return if (buildId == null) nodes.firstOrNull { it.modelPath == projectPath } else null
+  }
+  if (buildId == null) {
+    return byPath.firstOrNull { it.buildPath == ":" } ?: byPath.singleOrNull()
+  }
+  val trimmed = buildId.trim()
+  byPath.firstOrNull { samePath(it.buildRootDir, trimmed) }?.let { return it }
+  if (trimmed.isEmpty() || trimmed == ":") {
+    byPath.firstOrNull { it.buildPath == ":" }?.let { return it }
+  }
+  val normalizedBuildPath = if (trimmed.startsWith(":")) trimmed else ":$trimmed"
+  byPath.firstOrNull { it.buildPath == normalizedBuildPath }?.let { return it }
+  val stripped = trimmed.removePrefix(":")
+  byPath.firstOrNull { it.buildPath != ":" && (it.buildName == stripped || File(it.buildRootDir).name == stripped) }
+    ?.let { return it }
+  return byPath.singleOrNull { it.buildName == stripped || File(it.buildRootDir).name == stripped }
+}
+
+private fun samePath(a: String, b: String): Boolean {
+  if (a == b) return true
+  if (a.isEmpty() || b.isEmpty()) return false
+  val fileA = File(a)
+  val fileB = File(b)
+  if (!fileA.isAbsolute || !fileB.isAbsolute) return false
+  return try {
+    fileA.canonicalPath == fileB.canonicalPath
+  } catch (_: Exception) {
+    false
+  }
+}
+
+internal fun resolveVariants(
+  specs: Map<String, ProjectVariantSpec>,
+  requestedVariant: String?,
+  queryGraphs: (List<Pair<String, String>>) -> List<List<ResolvedGraphEntry>>,
+): Map<String, String> {
+  val selected = LinkedHashMap<String, String>()
+  val primaryRoots = specs.values.filter { it.projectType == "APPLICATION" || it.projectType == "DYNAMIC_FEATURE" }
+  val testRoots = specs.values.filter { it.projectType == "TEST" }
+  val roots = primaryRoots + testRoots
+
+  for (root in roots) {
+    defaultVariant(root.variants, requestedVariant)?.let { selected[root.node.modelPath] = it }
+  }
+
+  val rootPairs = roots.mapNotNull { root -> selected[root.node.modelPath]?.let { root.node.modelPath to it } }
+  if (rootPairs.isNotEmpty()) {
+    val allNodes = specs.values.map { it.node }
+    for (entries in queryGraphs(rootPairs)) {
+      for (entry in entries) {
+        val node = resolveProjectNode(entry.buildId, entry.projectPath, allNodes)
+        if (node != null) selected.putIfAbsent(node.modelPath, entry.variant)
+      }
+    }
+  }
+
+  if (roots.isEmpty() && requestedVariant != null) {
+    for (spec in specs.values) {
+      if (spec.variants.any { it.name == requestedVariant }) {
+        selected.putIfAbsent(spec.node.modelPath, requestedVariant)
+      }
+    }
+  }
+
+  val reference = primaryRoots.firstNotNullOfOrNull { root ->
+    selected[root.node.modelPath]?.let { name -> root.variants.firstOrNull { it.name == name } }
+  } ?: testRoots.firstNotNullOfOrNull { root ->
+    selected[root.node.modelPath]?.let { name -> root.variants.firstOrNull { it.name == name } }
+  } ?: specs.values.firstNotNullOfOrNull { spec ->
+    selected[spec.node.modelPath]?.let { name -> spec.variants.firstOrNull { it.name == name } }
+  }
+
+  for (spec in specs.values) {
+    if (spec.node.modelPath in selected) continue
+    matchVariant(spec.variants, reference, requestedVariant)?.let { selected[spec.node.modelPath] = it }
+  }
+  return selected
+}
+
+private fun defaultVariant(variants: List<VariantInfo>, requested: String?): String? {
+  if (requested != null && variants.any { it.name == requested }) return requested
+  return (variants.firstOrNull { it.buildType == "debug" } ?: variants.firstOrNull())?.name
+}
+
+private fun matchVariant(variants: List<VariantInfo>, reference: VariantInfo?, requested: String?): String? {
+  if (requested != null && variants.any { it.name == requested }) return requested
+  if (reference != null) {
+    variants.firstOrNull { it.name == reference.name }?.let { return it.name }
+    val sameBuildType = variants.filter { it.buildType == reference.buildType }
+    sameBuildType.firstOrNull { reference.productFlavors.containsAll(it.productFlavors) }?.let { return it.name }
+    sameBuildType.firstOrNull()?.let { return it.name }
+  }
+  return defaultVariant(variants, requested)
+}
+
 class SyncAction(private val requestedVariant: String?) : BuildAction<String> {
 
-  private class AndroidModels(
+  private class ProjectEntry(
+    val node: ProjectNode,
     val project: BasicGradleProject,
+  )
+
+  private class AndroidModels(
+    val entry: ProjectEntry,
     val versions: Versions,
     val basic: BasicAndroidProject,
     val android: AndroidProject,
   )
 
-  /** Raw `ProjectGraph.resolvedVariants` keys, reported for diagnosing the key format across AGP versions. */
-  private val projectGraphKeys = mutableListOf<String>()
+  private val projectGraphKeys: MutableList<String> = Collections.synchronizedList(mutableListOf())
 
   override fun execute(controller: BuildController): String {
-    val build = controller.buildModel
-    val projects = build.projects.toList()
+    val rootBuild = controller.buildModel
+    val entries = collectProjects(rootBuild)
     val problems = JsonArray()
+    val buildEnvironment = safe { controller.findModel(BuildEnvironment::class.java) }
 
-    val androidModels: Map<String, AndroidModels> = runAll(controller, projects) { c, project ->
-      fetchAndroidModels(c, project, problems)
-    }.filterNotNull().associateBy { it.project.path }
+    val androidModels: Map<String, AndroidModels> = runAll(controller, entries) { c, entry ->
+      fetchAndroidModels(c, entry, problems)
+    }.filterNotNull().associateBy { it.entry.node.modelPath }
 
     val selected = selectVariants(controller, androidModels, problems)
 
-    val extras: List<String?> = runAll(controller, projects) { c, project ->
-      fetchExtras(c, project, selected[project.path], problems)
+    val extras: List<String?> = runAll(controller, entries) { c, entry ->
+      fetchExtras(c, entry, selected[entry.node.modelPath], problems)
     }
+
+    var gradleVersion: String? = safe { buildEnvironment?.gradle?.gradleVersion }
+    val javaHome: String = safe { buildEnvironment?.java?.javaHome?.absolutePath }
+      ?: System.getProperty("java.home")
 
     val result = JsonObject()
     result.addProperty("schemaVersion", 1)
-    result.addProperty("rootDir", build.rootProject.projectDirectory.absolutePath)
-    result.addProperty("rootProjectName", build.rootProject.name)
+    result.addProperty("rootDir", rootBuild.rootProject.projectDirectory.absolutePath)
+    result.addProperty("rootProjectName", rootBuild.rootProject.name)
     requestedVariant?.let { result.addProperty("requestedVariant", it) }
+
     val projectsJson = JsonArray()
-    projects.forEachIndexed { index, project ->
+    entries.forEachIndexed { index, entry ->
       val json = JsonObject()
-      json.addProperty("path", project.path)
-      json.addProperty("name", project.name)
-      json.addProperty("dir", project.projectDirectory.absolutePath)
-      androidModels[project.path]?.let { models ->
-        val variant = selected[project.path]
+      json.addProperty("path", entry.node.modelPath)
+      json.addProperty("name", entry.project.name)
+      json.addProperty("dir", entry.project.projectDirectory.absolutePath)
+      if (entry.node.buildPath != ":") {
+        json.addProperty("buildPath", entry.node.buildPath)
+        json.addProperty("projectPath", entry.node.projectPath)
+      }
+      androidModels[entry.node.modelPath]?.let { models ->
+        val variant = selected[entry.node.modelPath]
         if (variant != null) json.add("android", androidJson(models, variant))
       }
       extras[index]?.let { text ->
-        runCatching { JsonParser.parseString(text) }
-          .onSuccess { json.add("extras", it) }
-          .onFailure { problems.add(problem(project.path, "extras", "unparsable extras: ${it.message}")) }
+        runCatching { JsonParser.parseString(text).asJsonObject }
+          .onSuccess { extrasObj ->
+            if (gradleVersion == null) {
+              gradleVersion = extrasObj.get("gradleVersion")?.takeIf { !it.isJsonNull }?.asString
+            }
+            json.add("extras", extrasObj)
+          }
+          .onFailure { problems.add(problem(entry.node.modelPath, "extras", "unparsable extras: ${it.message}")) }
       }
       projectsJson.add(json)
     }
+    gradleVersion?.let { result.addProperty("gradleVersion", it) }
+    result.addProperty("javaHome", javaHome)
     result.add("projects", projectsJson)
     result.add("problems", problems)
     result.add("selectedVariants", JsonObject().apply { selected.forEach { (k, v) -> addProperty(k, v) } })
@@ -80,89 +233,145 @@ class SyncAction(private val requestedVariant: String?) : BuildAction<String> {
     return result.toString()
   }
 
-  /** Runs one action per project, in parallel when the build allows it (`org.gradle.tooling.parallel`). */
-  private fun <T> runAll(
+  private fun collectProjects(rootBuild: GradleBuild): List<ProjectEntry> {
+    val result = mutableListOf<ProjectEntry>()
+    val visitedBuilds = LinkedHashSet<File>()
+    val queue = ArrayDeque<Pair<GradleBuild, Boolean>>()
+    queue.add(rootBuild to true)
+
+    while (queue.isNotEmpty()) {
+      val (build, isRoot) = queue.removeFirst()
+      val buildRootDir = safe { build.buildIdentifier.rootDir.canonicalFile }
+        ?: build.rootProject.projectDirectory.canonicalFile
+      if (!visitedBuilds.add(buildRootDir)) continue
+
+      val buildName = build.rootProject.name
+      val buildPath = if (isRoot) {
+        ":"
+      } else {
+        safe { build.rootProject.buildTreePath }?.takeIf { it.isNotBlank() && it != ":" }
+          ?: ":$buildName"
+      }
+
+      for (project in build.projects) {
+        val modelPath = if (isRoot) {
+          project.path
+        } else {
+          safe { project.buildTreePath }?.takeIf { it.isNotBlank() }
+            ?: if (project.path == ":") buildPath else "$buildPath${project.path}"
+        }
+        result += ProjectEntry(
+          node = ProjectNode(
+            modelPath = modelPath,
+            buildPath = buildPath,
+            buildRootDir = buildRootDir.absolutePath,
+            buildName = buildName,
+            projectPath = project.path,
+          ),
+          project = project,
+        )
+      }
+
+      safe { build.includedBuilds }?.forEach { queue.add(it to false) }
+      safe { build.editableBuilds }?.forEach { queue.add(it to false) }
+    }
+    return result
+  }
+
+  private fun <I, T> runAll(
     controller: BuildController,
-    projects: List<BasicGradleProject>,
-    body: (BuildController, BasicGradleProject) -> T,
+    items: List<I>,
+    body: (BuildController, I) -> T,
   ): List<T> {
-    val actions = projects.map { project -> BuildAction { c -> body(c, project) } }
+    val actions = items.map { item -> BuildAction { c -> body(c, item) } }
     return try {
       controller.run(actions)
-    } catch (e: UnsupportedOperationException) {
-      projects.map { body(controller, it) }
+    } catch (_: UnsupportedOperationException) {
+      items.map { body(controller, it) }
     }
   }
 
-  private fun fetchAndroidModels(c: BuildController, project: BasicGradleProject, problems: JsonArray): AndroidModels? {
+  private fun fetchAndroidModels(c: BuildController, entry: ProjectEntry, problems: JsonArray): AndroidModels? {
     val versions = try {
-      c.findModel(project, Versions::class.java)
-    } catch (e: Exception) {
+      c.findModel(entry.project, Versions::class.java)
+    } catch (_: Exception) {
       null
     } ?: return null
     return try {
       AndroidModels(
-        project,
+        entry,
         versions,
-        c.getModel(project, BasicAndroidProject::class.java),
-        c.getModel(project, AndroidProject::class.java),
+        c.getModel(entry.project, BasicAndroidProject::class.java),
+        c.getModel(entry.project, AndroidProject::class.java),
       )
     } catch (e: Exception) {
-      synchronized(problems) { problems.add(problem(project.path, "android-models", e.describe())) }
+      synchronized(problems) { problems.add(problem(entry.node.modelPath, "android-models", e.describe())) }
       null
     }
   }
 
-  private fun fetchExtras(c: BuildController, project: BasicGradleProject, variant: String?, problems: JsonArray): String? =
+  private fun fetchExtras(c: BuildController, entry: ProjectEntry, variant: String?, problems: JsonArray): String? =
     try {
-      c.findModel(project, KodaExtras::class.java, KodaExtrasParameter::class.java) {
+      c.findModel(entry.project, KodaExtras::class.java, KodaExtrasParameter::class.java) {
         it.variant = variant
       }?.json
     } catch (e: Exception) {
-      synchronized(problems) { problems.add(problem(project.path, "extras", e.describe())) }
+      synchronized(problems) { problems.add(problem(entry.node.modelPath, "extras", e.describe())) }
       null
     }
-
-  // ---- variant selection ----
 
   private fun selectVariants(
     controller: BuildController,
     models: Map<String, AndroidModels>,
     problems: JsonArray,
   ): Map<String, String> {
-    val selected = LinkedHashMap<String, String>()
-    val roots = models.values.filter {
-      it.basic.projectType == ProjectType.APPLICATION || it.basic.projectType == ProjectType.DYNAMIC_FEATURE
-    }
-    for (root in roots) defaultVariant(root.basic, requestedVariant)?.let { selected[root.project.path] = it }
-
-    // Android Studio's own resolution: which variant of every reachable module the app actually consumes.
-    val graphs = runAll(controller, roots.map { it.project }) { c, project ->
-      val variant = selected[project.path] ?: return@runAll null
-      try {
-        c.findModel(project, ProjectGraph::class.java, ModelBuilderParameter::class.java) { p -> p.configure(variant) }
-          ?.resolvedVariants
-      } catch (e: Exception) {
-        synchronized(problems) { problems.add(problem(project.path, "project-graph", e.describe())) }
-        null
-      }
-    }
-    for (graph in graphs) {
-      graph?.forEach { (key, variant) ->
-        projectGraphKeys.add(key)
-        val path = models.keys.firstOrNull { key == it } ?: models.keys.firstOrNull { it != ":" && key.endsWith(it) }
-        if (path != null) selected.putIfAbsent(path, variant)
-      }
+    val specs = models.mapValues { (_, model) ->
+      ProjectVariantSpec(
+        node = model.entry.node,
+        projectType = safe { model.basic.projectType.name },
+        variants = model.basic.variants.map { v ->
+          VariantInfo(
+            name = v.name,
+            buildType = safe { v.buildType },
+            productFlavors = safe { v.productFlavors.toList() } ?: emptyList(),
+          )
+        },
+      )
     }
 
-    val reference = roots.firstNotNullOfOrNull { root ->
-      selected[root.project.path]?.let { name -> root.basic.variants.firstOrNull { it.name == name } }
+    return resolveVariants(specs, requestedVariant) { rootPairs ->
+      runAll(controller, rootPairs) { c, (modelPath, variant) ->
+        val project = models[modelPath]?.entry?.project ?: return@runAll emptyList()
+        try {
+          val graph = c.findModel(project, ProjectGraph::class.java, ModelBuilderParameter::class.java) { p ->
+            p.configure(variant)
+          } ?: return@runAll emptyList()
+          extractGraphEntries(graph)
+        } catch (e: Exception) {
+          synchronized(problems) { problems.add(problem(modelPath, "project-graph", e.describe())) }
+          emptyList()
+        }
+      }
     }
-    for (model in models.values) {
-      if (model.project.path in selected) continue
-      matchVariant(model.basic, reference)?.let { selected[model.project.path] = it }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun extractGraphEntries(graph: ProjectGraph): List<ResolvedGraphEntry> {
+    val withInfo = safe { graph.resolvedVariantsWithProjectInfo }
+    if (!withInfo.isNullOrEmpty()) {
+      return withInfo.mapNotNull { (info, variant) ->
+        val projectPath = safe { info.projectPath } ?: return@mapNotNull null
+        val buildId = safe { info.buildId }
+        projectGraphKeys.add("${buildId.orEmpty()}@@$projectPath")
+        ResolvedGraphEntry(buildId = buildId, projectPath = projectPath, variant = variant)
+      }
     }
-    return selected
+    val legacy = safe { graph.resolvedVariants } ?: return emptyList()
+    return legacy.map { (key, variant) ->
+      projectGraphKeys.add(key)
+      val (buildId, projectPath) = parseLegacyGraphKey(key)
+      ResolvedGraphEntry(buildId = buildId, projectPath = projectPath, variant = variant)
+    }
   }
 
   private fun ModelBuilderParameter.configure(variant: String) {
@@ -172,37 +381,18 @@ class SyncAction(private val requestedVariant: String?) : BuildAction<String> {
     dontBuildAndroidTestRuntimeClasspath = true
     dontBuildTestFixtureRuntimeClasspath = true
     dontBuildScreenshotTestRuntimeClasspath = true
-    // AGP reads `map[suffix] ?: false`, so an empty map would build every host-test runtime classpath.
     dontBuildHostTestRuntimeClasspath = mapOf("UnitTest" to true, "ScreenshotTest" to true)
     additionalArtifactsInModel = false
   }
 
-  private fun defaultVariant(basic: BasicAndroidProject, requested: String?): String? {
-    val variants = basic.variants.toList()
-    if (requested != null && variants.any { it.name == requested }) return requested
-    return (variants.firstOrNull { it.buildType == "debug" } ?: variants.firstOrNull())?.name
-  }
-
-  private fun matchVariant(basic: BasicAndroidProject, reference: BasicVariant?): String? {
-    val variants = basic.variants.toList()
-    if (reference != null) {
-      variants.firstOrNull { it.name == reference.name }?.let { return it.name }
-      val sameBuildType = variants.filter { it.buildType == reference.buildType }
-      sameBuildType.firstOrNull { reference.productFlavors.containsAll(it.productFlavors) }?.let { return it.name }
-      sameBuildType.firstOrNull()?.let { return it.name }
-    }
-    return defaultVariant(basic, null)
-  }
-
-  // ---- JSON for one Android project ----
-
+  @Suppress("DEPRECATION")
   private fun androidJson(models: AndroidModels, variantName: String): JsonObject {
     val basic = models.basic
     val basicVariant = basic.variants.firstOrNull { it.name == variantName }
     val variant = models.android.variants.firstOrNull { it.name == variantName }
     val json = JsonObject()
     json.addProperty("agpVersion", models.versions.agp)
-    json.addProperty("projectType", basic.projectType.name)
+    json.addProperty("projectType", safe { basic.projectType.name } ?: "UNKNOWN")
     json.addProperty("namespace", safe { models.android.namespace })
     json.addProperty("buildFolder", safe { basic.buildFolder.absolutePath })
     json.addProperty("selectedVariant", variantName)
@@ -241,12 +431,18 @@ class SyncAction(private val requestedVariant: String?) : BuildAction<String> {
           artifact = androidTestArtifact,
         ))
       }
+      val testFixturesArtifact = safe { variant.testFixturesArtifact }
+      if (testFixturesArtifact != null) {
+        components.add("testFixtures", componentJson(
+          providers = testFixturesProviders(basic, basicVariant),
+          artifact = testFixturesArtifact,
+        ))
+      }
     }
     json.add("components", components)
     return json
   }
 
-  /** Source providers that contribute to a variant's main sources, most general first. */
   private fun mainProviders(basic: BasicAndroidProject, variant: BasicVariant): List<SourceProvider> = buildList {
     safe { basic.mainSourceSet?.sourceProvider }?.let(::add)
     for (flavor in variant.productFlavors) {
@@ -257,6 +453,7 @@ class SyncAction(private val requestedVariant: String?) : BuildAction<String> {
     safe { variant.mainArtifact.variantSourceProvider }?.let(::add)
   }.distinctBy { it.name }
 
+  @Suppress("DEPRECATION")
   private fun testProviders(basic: BasicAndroidProject, variant: BasicVariant, device: Boolean): List<SourceProvider> {
     fun SourceSetContainer.testProvider(): SourceProvider? =
       if (device) safe { deviceTestSourceProviders["AndroidTest"] } ?: safe { androidTestSourceProvider }
@@ -268,6 +465,21 @@ class SyncAction(private val requestedVariant: String?) : BuildAction<String> {
       safe { basic.mainSourceSet }?.testProvider()?.let(::add)
       for (flavor in variant.productFlavors) basic.productFlavorSourceSets.findContainer(flavor)?.testProvider()?.let(::add)
       variant.buildType?.let { basic.buildTypeSourceSets.findContainer(it) }?.testProvider()?.let(::add)
+      artifact?.let { a ->
+        safe { a.multiFlavorSourceProvider }?.let(::add)
+        safe { a.variantSourceProvider }?.let(::add)
+      }
+    }.distinctBy { it.name }
+  }
+
+  private fun testFixturesProviders(basic: BasicAndroidProject, variant: BasicVariant): List<SourceProvider> {
+    val artifact: BasicArtifact? = safe { variant.testFixturesArtifact }
+    return buildList {
+      safe { basic.mainSourceSet?.testFixturesSourceProvider }?.let(::add)
+      for (flavor in variant.productFlavors) {
+        basic.productFlavorSourceSets.findContainer(flavor)?.let { safe { it.testFixturesSourceProvider } }?.let(::add)
+      }
+      variant.buildType?.let { basic.buildTypeSourceSets.findContainer(it) }?.let { safe { it.testFixturesSourceProvider } }?.let(::add)
       artifact?.let { a ->
         safe { a.multiFlavorSourceProvider }?.let(::add)
         safe { a.variantSourceProvider }?.let(::add)
@@ -296,7 +508,7 @@ class SyncAction(private val requestedVariant: String?) : BuildAction<String> {
     })
     json.addProperty("compileTaskName", safe { artifact.compileTaskName })
     json.add("ideSetupTaskNames", strings(safe { artifact.ideSetupTaskNames }))
-    (artifact as? com.android.builder.model.v2.ide.AndroidArtifact)?.let { android ->
+    (artifact as? AndroidArtifact)?.let { android ->
       json.addProperty("sourceGenTaskName", safe { android.sourceGenTaskName })
     }
     return json
@@ -314,10 +526,9 @@ class SyncAction(private val requestedVariant: String?) : BuildAction<String> {
     addProperty("message", message)
   }
 
-  /** Older AGP versions don't implement every getter; the Tooling API throws for missing ones. */
   private inline fun <T> safe(block: () -> T): T? = try {
     block()
-  } catch (e: Exception) {
+  } catch (_: Exception) {
     null
   }
 

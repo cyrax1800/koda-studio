@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.actions.hover
 
 class DocFormatter {
@@ -30,11 +20,11 @@ class DocFormatter {
         )
     }
 
-    /** Hover runs on several threads at once, which a plain map doesn't survive. */
+
     private val cache = com.github.benmanes.caffeine.cache.Caffeine.newBuilder().maximumSize(1000).build<String, String>()
 
     fun formatDoc(doc: String): String {
-        // Quick cache check
+
         cache.getIfPresent(doc)?.let { return it }
 
         val cleaned = doc.removePrefix("/**").removeSuffix("*/")

@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Koda Studio contributors
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.actions.autocomplete
 
 import com.intellij.openapi.util.text.StringUtil
@@ -39,13 +29,6 @@ import org.jetbrains.kotlin.psi.KtWhileExpression
 
 private val LABEL_BEFORE_CURSOR = Regex("""\b(this|super|return|break|continue)@([\p{L}_][\p{L}\p{N}_]*)?$""")
 
-/**
- * The labels in reach after `this@`, `super@`, `return@`, `break@` or `continue@`; null when the cursor isn't after one.
- * - `this@`: every receiver in scope, innermost first, with its type: lambdas with a receiver named by their call
- *   (`lifecycleScope.apply { this@apply }`) or explicit label, enclosing classes, extension functions;
- * - `return@`: the enclosing lambdas and the function;
- * - `break@`, `continue@`: the labelled loops around the cursor.
- */
 fun labelCompletion(ktFile: KtFile, offset: Int): List<CompletionItem>? {
     val text = ktFile.text
     val lineStart = text.lastIndexOf('\n', (offset - 1).coerceAtLeast(0)) + 1
@@ -68,12 +51,11 @@ fun labelCompletion(ktFile: KtFile, offset: Int): List<CompletionItem>? {
             if (type != null) labelDetails = CompletionItemLabelDetails().apply { description = type }
             textEdit = Either.forLeft(TextEdit(Range(start, end), label))
             filterText = label
-            sortText = "0%03d".format(i) // innermost first
+            sortText = "0%03d".format(i)
         }
     }
 }
 
-/** Receivers in scope, innermost first, as (label, rendered type). */
 private fun receiverLabels(ktFile: KtFile, element: KtElement): List<Pair<String, String?>> = analyze(ktFile) {
     ktFile.scopeContext(element).implicitReceivers.mapNotNull { receiver: KaScopeImplicitReceiverValue ->
         val owner = receiver.ownerSymbol.psi
@@ -107,7 +89,6 @@ private fun loopLabels(at: PsiElement): List<Pair<String, String?>> = generateSe
     .map { it to null }
     .toList()
 
-/** A lambda's label: explicit (`outer@ { }`), else the function it's passed to (`apply { }` → `apply`). */
 private fun lambdaLabel(literal: KtFunctionLiteral): String? {
     val lambda = literal.parent as? KtLambdaExpression ?: return null
     (lambda.parent as? KtLabeledExpression)?.getLabelName()?.let { return it }

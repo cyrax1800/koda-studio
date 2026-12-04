@@ -1,14 +1,3 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- * Modified 2026 by Koda Studio contributors.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.analysis.modules
 
 import com.google.gson.Gson
@@ -28,13 +17,13 @@ data class SerializedModule(
     val sourceRoots: List<String>? = null,
     val javaVersion: String,
     val isSource: Boolean,
-    // SourceModule
+
     val kotlinVersion: String? = null,
-    /** Kotlin compiler arguments of a source module, e.g. `-Xexplicit-backing-fields` or `-opt-in=…`. */
+
     val compilerArguments: List<String>? = null,
-    /** Dependencies whose `internal` declarations this module sees, as the compiler's `-Xfriend-paths`: test → main. */
+
     val friends: List<String>? = null,
-    // LibraryModule
+
     val isJdk: Boolean? = null,
 )
 
@@ -110,7 +99,7 @@ fun buildModulesGraph(
                         kotlinVersion = languageVersionOf(serialized.kotlinVersion),
                         javaVersion = jvmTargetOf(serialized.javaVersion),
                         contentRoots = serialized.contentRoots.map { Path(it) },
-                        dependencies = emptyList(), // Break the cycle by not including dependencies
+                        dependencies = emptyList(),
                         project = project
                     )
                 } else {
@@ -120,7 +109,7 @@ fun buildModulesGraph(
                         isJdk = serialized.isJdk ?: false,
                         contentRoots = serialized.contentRoots.map { Path(it) },
                         sourceRoots = serialized.sourceRoots?.map { Path(it) },
-                        dependencies = emptyList(), // Break the cycle by not including dependencies
+                        dependencies = emptyList(),
                         project = project,
                         appEnvironment = appEnvironment,
                     )
@@ -174,10 +163,6 @@ private fun buildModule(
         )
     }
 
-/**
- * Projects may use a newer language version than this compiler supports as stable (e.g. 2.3 on a 2.2 compiler).
- * Analysing with an unstable version breaks resolution, so anything newer, or unknown, uses the newest stable one.
- */
 private fun languageVersionOf(value: String?): LanguageVersion {
     val version = value?.let { LanguageVersion.fromVersionString(it) } ?: return LanguageVersion.LATEST_STABLE
     return if (version > LanguageVersion.LATEST_STABLE) LanguageVersion.LATEST_STABLE else version

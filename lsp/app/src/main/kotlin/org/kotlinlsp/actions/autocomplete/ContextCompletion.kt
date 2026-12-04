@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Koda Studio contributors
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.actions.autocomplete
 
 import com.intellij.openapi.util.text.StringUtil
@@ -25,6 +15,7 @@ import org.jetbrains.kotlin.analysis.api.KaExperimentalApi
 import org.jetbrains.kotlin.analysis.api.KaSession
 import org.jetbrains.kotlin.analysis.api.resolution.KaCallCandidateInfo
 import org.jetbrains.kotlin.analysis.api.resolution.KaFunctionCall
+import org.jetbrains.kotlin.analysis.api.resolution.symbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaFunctionSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaCallableSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaClassSymbol
@@ -45,11 +36,10 @@ import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtValueArgument
 import org.jetbrains.kotlin.psi.KtValueArgumentList
 
-/** Where the word being typed stands, which decides the keywords that fit. */
 enum class CompletionPosition { TOP_LEVEL, CLASS_BODY, STATEMENT, EXPRESSION }
 
 fun completionPosition(element: PsiElement): CompletionPosition {
-    // The typed word's own expression, then what contains it.
+
     var node: PsiElement = element
     if (node is KtNameReferenceExpression) node = node.parent ?: return CompletionPosition.EXPRESSION
     return when (node) {
@@ -73,7 +63,6 @@ private val MEMBER_KEYWORDS = listOf("override", "protected", "final", "lateinit
 private val EXPRESSIONS = listOf("if", "when", "try", "this", "super", "null", "true", "false", "object", "throw")
 private val STATEMENTS = listOf("val", "var", "fun", "return", "for", "while", "do", "break", "continue", "class")
 
-/** Keywords as they are usually followed: a name after `fun`, a condition after `if`, nothing after `null`. */
 private fun keywordInsert(keyword: String): Pair<String, InsertTextFormat> = when (keyword) {
     "if", "while", "for", "when" -> "$keyword (\$1) {\n\t\$0\n}" to InsertTextFormat.Snippet
     "try" -> "try {\n\t\$0\n} catch (e: Exception) {\n}" to InsertTextFormat.Snippet
@@ -102,10 +91,6 @@ fun keywordItems(position: CompletionPosition, prefix: String): List<CompletionI
     }
 }
 
-/**
- * `name =` for the parameters of the call being typed into that aren't passed yet (`Row(mod` → `modifier =`), from
- * every candidate overload. They sort first, as in Android Studio.
- */
 fun KaSession.namedArgumentItems(element: PsiElement, prefix: String): List<CompletionItem> {
     val argument = element.parentOfType<KtValueArgument>(withSelf = true) ?: return emptyList()
     if (argument is KtLambdaArgument || argument.getArgumentName() != null) return emptyList()
@@ -114,14 +99,14 @@ fun KaSession.namedArgumentItems(element: PsiElement, prefix: String): List<Comp
     val passed = call.valueArguments.mapNotNullTo(HashSet()) { it.getArgumentName()?.asName?.asString() }
     val candidates = try {
         call.resolveToCallCandidates().mapNotNull<KaCallCandidateInfo, KaFunctionSymbol> { info ->
-            (info.candidate as? KaFunctionCall<*>)?.partiallyAppliedSymbol?.signature?.symbol as? KaFunctionSymbol
+            (info.candidate as? KaFunctionCall<*>)?.symbol as? KaFunctionSymbol
         }
     } catch (e: Exception) {
         return emptyList()
     }
     val items = LinkedHashMap<String, CompletionItem>()
     for (function in candidates) {
-        if (!function.hasStableParameterNames) continue // Java parameters have no names to pass
+        if (!function.hasStableParameterNames) continue
         for (parameter in function.valueParameters) {
             val name = parameter.name.asString()
             if (name in passed || !name.startsWith(prefix, ignoreCase = true) || name in items) continue
@@ -142,19 +127,15 @@ internal val DEFAULT_IMPORTS = setOf(
     "kotlin.sequences", "kotlin.text", "kotlin.jvm", "java.lang",
 )
 
-/**
- * In a class body, each open or abstract inherited member that isn't overridden yet, completed as its whole signature:
- * abstract members get a `TODO` body, open ones call `super`. Offered when typing `override` or the member's name.
- */
 @OptIn(KaExperimentalApi::class)
 fun KaSession.overrideItems(ktFile: KtFile, element: PsiElement, prefix: String, offset: Int): List<CompletionItem> {
     val owner = element.parentOfType<KtClassOrObject>(withSelf = true) ?: return emptyList()
     val classSymbol = owner.classSymbol as? KaClassSymbol ?: return emptyList()
-    // `override on|`, `override fun on|`, `fun on|`: the header written so far is replaced by the whole signature.
+
     val wordStart = offset - prefix.length
     val header = HEADER_BEFORE_NAME.find(ktFile.text.substring(0, wordStart))?.takeIf { it.value.isNotBlank() }
     val keywordTyped = header != null
-    val headerKind = header?.groups?.get(1)?.value // fun, val or var
+    val headerKind = header?.groups?.get(1)?.value
     val overridden = classSymbol.declaredMemberScope.callables.mapNotNullTo(HashSet()) { it.name?.asString() }
     val imports = ImportInserter(ktFile)
     val items = mutableListOf<CompletionItem>()
@@ -172,7 +153,7 @@ fun KaSession.overrideItems(ktFile: KtFile, element: PsiElement, prefix: String,
         val (signature, body) = when (member) {
             is KaNamedFunctionSymbol -> {
                 val typeParameters = member.typeParameters.joinToString(", ", "<", "> ") { it.name.asString() }.takeIf { member.typeParameters.isNotEmpty() } ?: ""
-                // `onCreate(savedInstanceState: Bundle?)`, not `onCreate(p0: Bundle?)`, when the SDK's sources are installed.
+
                 val names = parameterNames(member)
                 val parameters = member.valueParameters.withIndex().joinToString(", ") { (i, it) -> (if (it.isVararg) "vararg " else "") + "${names[i]}: ${render(it.returnType)}" }
                 val returns = if (member.returnType.isUnitType) "" else ": ${render(member.returnType)}"

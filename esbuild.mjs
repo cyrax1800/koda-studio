@@ -16,7 +16,6 @@ const context = await esbuild.context({
   logLevel: 'info',
 });
 
-// Starts the server for Zed (zed/), which can't run a VS Code extension.
 const zedLauncher = await esbuild.context({
   entryPoints: ['src/zed/launcher.ts'],
   bundle: true,

@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.common
 
 import com.intellij.openapi.util.TextRange
@@ -16,68 +6,67 @@ import com.intellij.psi.PsiFile
 import org.eclipse.lsp4j.Position
 import org.eclipse.lsp4j.Range
 import org.jetbrains.kotlin.psi.KtElement
-import java.nio.file.Paths
-import java.net.URI
 import org.jetbrains.kotlin.psi.KtFile
+import java.net.URI
+import java.nio.file.Paths
 
-fun Position.toOffset(ktFile: KtFile): Int {
+fun Position.toOffset(ktFile: PsiFile): Int {
+    val document = ktFile.viewProvider.document
+    if (document != null) {
+        val textLength = document.textLength
+        if (textLength == 0) return 0
+        val lineCount = document.lineCount
+        if (line < 0) return 0
+        if (line >= lineCount) return textLength
+        val lineStart = document.getLineStartOffset(line)
+        val lineEnd = document.getLineEndOffset(line)
+        val safeChar = character.coerceIn(0, (lineEnd - lineStart).coerceAtLeast(0))
+        return (lineStart + safeChar).coerceIn(0, textLength)
+    }
     val text = ktFile.text
     if (text.isEmpty()) return 0
-    
-    // Get the lines and ensure bounds checking
-    val lines = text.lines()
-    if (line >= lines.size) {
-        // Position is beyond file, return end of file
-        return text.length
-    }
-    
-    // Check character position is within the line
-    val lineText = lines[line]
-    val safeCharacter = character.coerceIn(0, lineText.length)
-    
-    return try {
-        StringUtil.lineColToOffset(text, line, safeCharacter)
-    } catch (e: IndexOutOfBoundsException) {
-        // Fallback: calculate manually
-        var offset = 0
-        for (i in 0 until line) {
-            offset += lines[i].length + 1 // +1 for newline
-        }
-        offset + safeCharacter.coerceIn(0, lineText.length)
-    }
+    return StringUtil.lineColToOffset(text, line.coerceAtLeast(0), character.coerceAtLeast(0))
+        .let { if (it < 0) text.length else it.coerceIn(0, text.length) }
 }
 
-fun TextRange.toLspRange(ktFile: PsiFile): Range {
-    val text = ktFile.text
-    val lineColumnStart = StringUtil.offsetToLineColumn(text, startOffset)
-    val lineColumnEnd = StringUtil.offsetToLineColumn(text, endOffset)
-
+fun TextRange.toLspRange(file: PsiFile): Range {
+    val document = file.viewProvider.document
+    if (document != null) {
+        val maxOffset = document.textLength
+        val safeStart = startOffset.coerceIn(0, maxOffset)
+        val safeEnd = endOffset.coerceIn(safeStart, maxOffset)
+        val startLine = document.getLineNumber(safeStart)
+        val endLine = document.getLineNumber(safeEnd)
+        return Range(
+            Position(startLine, safeStart - document.getLineStartOffset(startLine)),
+            Position(endLine, safeEnd - document.getLineStartOffset(endLine))
+        )
+    }
+    val text = file.text
+    val safeStart = startOffset.coerceIn(0, text.length)
+    val safeEnd = endOffset.coerceIn(safeStart, text.length)
+    val lineColumnStart = StringUtil.offsetToLineColumn(text, safeStart)
+    val lineColumnEnd = StringUtil.offsetToLineColumn(text, safeEnd)
     return Range(
         Position(lineColumnStart.line, lineColumnStart.column),
         Position(lineColumnEnd.line, lineColumnEnd.column)
     )
 }
 
-fun getElementRange(ktFile: KtFile, element: KtElement): Range {
-    val document = ktFile.viewProvider.document
-    val textRange = element.textRange
-    val startOffset = textRange.startOffset
-    val endOffset = textRange.endOffset
-    val start = document.getLineNumber(startOffset).let { line ->
-        Position(line, startOffset - document.getLineStartOffset(line))
-    }
-    val end = document.getLineNumber(endOffset).let { line ->
-        Position(line, endOffset - document.getLineStartOffset(line))
-    }
-    return Range(start, end)
-}
+fun getElementRange(ktFile: KtFile, element: KtElement): Range =
+    element.textRange.toLspRange(ktFile)
 
-fun Int.toLspPosition(ktFile: KtFile): Position {
-    val lineColumn = StringUtil.offsetToLineColumn(ktFile.text, this)
+fun Int.toLspPosition(ktFile: PsiFile): Position {
+    val document = ktFile.viewProvider.document
+    if (document != null) {
+        val safeOffset = coerceIn(0, document.textLength)
+        val line = document.getLineNumber(safeOffset)
+        return Position(line, safeOffset - document.getLineStartOffset(line))
+    }
+    val text = ktFile.text
+    val lineColumn = StringUtil.offsetToLineColumn(text, coerceIn(0, text.length))
     return Position(lineColumn.line, lineColumn.column)
 }
-
-fun Int.toOffset(ktFile: KtFile): Int = this
 
 fun String.normalizeUri(): String {
     return try {
@@ -89,38 +78,35 @@ fun String.normalizeUri(): String {
             this
         }
     } catch (e: Exception) {
-        // The client sends file URIs unencoded (`…/Application Support/…`), which `URI` rejects; they are already in
-        // the form the server uses. Logging each one only filled the output.
-        if (!any { it == ' ' }) info("normalizeUri failed on ‘$this’, returning original. reason: ${e.message}")
+        if (!any { it == ' ' }) info("normalizeUri failed on '$this', returning original. reason: ${e.message}")
         this
     }
 }
 
-/**
- * The file path of a `file:` URI, percent-encoded or as the client sends it, with spaces as they are
- * (`file:///Users/me/Library/Application Support/…`). `File(URI(…))` threw on those, so a project or the server's
- * index under such a folder broke navigation in library sources, formatting, and startup.
- */
 fun String.uriToPath(): String {
     if (!startsWith("file:")) return this
-    runCatching { return Paths.get(URI(this)).toString() }
+    try {
+        return Paths.get(URI(this)).toString()
+    } catch (_: Exception) {
+    }
     var raw = removePrefix("file://")
-    // `file:///C:/…` on Windows.
-    if (Regex("^/[A-Za-z]:").containsMatchIn(raw)) raw = raw.drop(1)
+    if (WINDOWS_DRIVE_PREFIX.containsMatchIn(raw)) raw = raw.drop(1)
     return Paths.get(raw).toString()
 }
+
+private val WINDOWS_DRIVE_PREFIX = Regex("^/[A-Za-z]:")
+private val WINDOWS_DRIVE_WITH_COLON = Regex("^[a-zA-Z]:/.*")
+private val WINDOWS_DRIVE_NO_COLON = Regex("^[a-zA-Z]/.*")
 
 private fun String.fixWindowsFileUri(): String {
     if (!startsWith("file://") || startsWith("file:///")) return this
 
     val pathPart = removePrefix("file://")
     return when {
-        pathPart.matches("^[a-zA-Z]:/.*".toRegex()) ->
-            "file:///$pathPart"
-
-        pathPart.matches("^[a-zA-Z]/.*".toRegex()) -> {
+        WINDOWS_DRIVE_WITH_COLON.matches(pathPart) -> "file:///$pathPart"
+        WINDOWS_DRIVE_NO_COLON.matches(pathPart) -> {
             val drive = pathPart.first()
-            val rest  = pathPart.drop(1)
+            val rest = pathPart.drop(1)
             "file:///$drive:$rest"
         }
         else -> this

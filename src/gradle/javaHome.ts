@@ -1,5 +1,3 @@
-// Picks the JDK that runs the sync. By default it is the JDK `./gradlew` would use in a terminal, so the sync
-// reuses the user's Gradle daemon instead of starting another one (a daemon is per Java home).
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -9,7 +7,7 @@ export interface JavaRuntime {
   home: string;
   java: string;
   version: number;
-  /** Set by the user. Only then is it forced onto the Gradle daemon as well. */
+
   explicit: boolean;
   source: string;
 }
@@ -20,12 +18,13 @@ export async function findJavaRuntime(
   configured: string | undefined,
   gradleRoot: string,
   setting = 'kodaStudio.gradle.javaHome',
+  minVersion = MIN_VERSION,
 ): Promise<JavaRuntime> {
   const tried: string[] = [];
   const accept = (home: string | undefined, source: string, explicit = false): JavaRuntime | undefined => {
     if (!home) return undefined;
     const runtime = inspect(home, source, explicit);
-    if (runtime && runtime.version >= MIN_VERSION) return runtime;
+    if (runtime && runtime.version >= minVersion) return runtime;
     tried.push(`${source}: ${home}${runtime ? ` (Java ${runtime.version})` : ' (not a JDK)'}`);
     return undefined;
   };
@@ -33,25 +32,26 @@ export async function findJavaRuntime(
   if (configured) {
     const runtime = accept(expandHome(configured), setting, true);
     if (runtime) return runtime;
-    throw new Error(`${setting} must point to a JDK ${MIN_VERSION}+ (tried ${tried.join('; ')})`);
+    throw new Error(`${setting} must point to a JDK ${minVersion}+ (tried ${tried.join('; ')})`);
   }
   const candidates: [string | undefined, string][] = [
     [gradleProperty(path.join(gradleRoot, 'gradle.properties'), 'org.gradle.java.home'), 'org.gradle.java.home'],
     [gradleProperty(path.join(gradleUserHome(), 'gradle.properties'), 'org.gradle.java.home'), '~/.gradle/gradle.properties'],
     [process.env.JAVA_HOME, 'JAVA_HOME'],
-    [await macJavaHome(), '/usr/libexec/java_home'],
   ];
   for (const [home, source] of candidates) {
     const runtime = accept(home, source);
     if (runtime) return runtime;
   }
+  const macRuntime = accept(await macJavaHome(minVersion), '/usr/libexec/java_home');
+  if (macRuntime) return macRuntime;
   const discovered = discoverInstalledJdks()
     .map((home) => inspect(home, 'installed JDK', false))
-    .filter((r): r is JavaRuntime => r !== undefined && r.version >= MIN_VERSION)
+    .filter((r): r is JavaRuntime => r !== undefined && r.version >= minVersion)
     .sort((a, b) => b.version - a.version);
   if (discovered[0]) return discovered[0];
   throw new Error(
-    `No JDK ${MIN_VERSION}+ found. Set ${setting} or JAVA_HOME.` + (tried.length ? ` Tried: ${tried.join('; ')}` : ''),
+    `No JDK ${minVersion}+ found. Set ${setting} or JAVA_HOME.` + (tried.length ? ` Tried: ${tried.join('; ')}` : ''),
   );
 }
 
@@ -63,7 +63,6 @@ function inspect(home: string, source: string, explicit: boolean): JavaRuntime |
   return { home, java, version, explicit, source };
 }
 
-/** Major version from `<home>/release` (`JAVA_VERSION="21.0.2"`, or `"1.8.0_392"` for Java 8). */
 export function javaVersion(home: string): number | undefined {
   let release: string;
   try {
@@ -76,24 +75,25 @@ export function javaVersion(home: string): number | undefined {
   return match[1] === '1' ? Number(match[2]) : Number(match[1]);
 }
 
-function gradleProperty(file: string, key: string): string | undefined {
+export function gradleProperty(file: string, key: string): string | undefined {
   let text: string;
   try {
     text = fs.readFileSync(file, 'utf8');
   } catch {
     return undefined;
   }
+  let result: string | undefined;
   for (const line of text.split(/\r?\n/)) {
     const match = /^\s*([^#!=:\s]+)\s*[=:]\s*(.*?)\s*$/.exec(line);
-    if (match && match[1] === key) return match[2]!.replace(/\\(.)/g, '$1');
+    if (match && match[1] === key) result = match[2]!.replace(/\\(.)/g, '$1');
   }
-  return undefined;
+  return result;
 }
 
-function macJavaHome(): Promise<string | undefined> {
+function macJavaHome(minVersion: number): Promise<string | undefined> {
   if (process.platform !== 'darwin') return Promise.resolve(undefined);
   return new Promise((resolve) => {
-    execFile('/usr/libexec/java_home', ['-v', `${MIN_VERSION}+`], { timeout: 5000 }, (error, stdout) => {
+    execFile('/usr/libexec/java_home', ['-v', `${minVersion}+`], { timeout: 5000 }, (error, stdout) => {
       resolve(error ? undefined : stdout.trim() || undefined);
     });
   });
@@ -124,7 +124,7 @@ function discoverInstalledJdks(): string[] {
       homes.push(fs.existsSync(path.join(base, 'Contents', 'Home')) ? path.join(base, 'Contents', 'Home') : base);
     }
   }
-  // Android Studio ships a full JDK (with jlink, unlike the Kotlin LSP's runtime).
+
   if (process.platform === 'darwin') homes.push('/Applications/Android Studio.app/Contents/jbr/Contents/Home');
   return homes;
 }
@@ -133,6 +133,6 @@ function gradleUserHome(): string {
   return process.env.GRADLE_USER_HOME ?? path.join(os.homedir(), '.gradle');
 }
 
-function expandHome(p: string): string {
-  return p.startsWith('~') ? path.join(os.homedir(), p.slice(1)) : p;
+export function expandHome(p: string): string {
+  return p.replace(/^~(?=\/|$|\\)/, os.homedir());
 }

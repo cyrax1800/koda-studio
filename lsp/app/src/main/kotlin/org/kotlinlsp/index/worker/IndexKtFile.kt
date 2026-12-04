@@ -1,67 +1,66 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- * Modified 2026 by Koda Studio contributors.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.index.worker
 
 import com.intellij.openapi.project.Project
 import com.intellij.psi.util.parentOfType
-import org.jetbrains.kotlin.psi.*
+import org.jetbrains.kotlin.psi.KtCallableDeclaration
+import org.jetbrains.kotlin.psi.KtClass
+import org.jetbrains.kotlin.psi.KtClassBody
+import org.jetbrains.kotlin.psi.KtClassOrObject
+import org.jetbrains.kotlin.psi.KtDeclaration
+import org.jetbrains.kotlin.psi.KtEnumEntry
+import org.jetbrains.kotlin.psi.KtFile
+import org.jetbrains.kotlin.psi.KtNamedFunction
+import org.jetbrains.kotlin.psi.KtObjectDeclaration
+import org.jetbrains.kotlin.psi.KtParameter
+import org.jetbrains.kotlin.psi.KtPrimaryConstructor
+import org.jetbrains.kotlin.psi.KtProperty
+import org.jetbrains.kotlin.psi.KtTreeVisitorVoid
+import org.jetbrains.kotlin.psi.KtTypeAlias
 import org.jetbrains.kotlin.psi.psiUtil.isAbstract
 import org.jetbrains.kotlin.psi.psiUtil.isExtensionDeclaration
 import org.jetbrains.kotlin.psi.psiUtil.isPrivate
 import org.jetbrains.kotlin.psi.psiUtil.isProtected
 import org.jetbrains.kotlin.psi.psiUtil.isTopLevelKtOrJavaMember
 import org.kotlinlsp.common.read
-import org.kotlinlsp.common.warn
-import org.kotlinlsp.index.db.*
+import org.kotlinlsp.index.db.Database
+import org.kotlinlsp.index.db.Declaration
+import org.kotlinlsp.index.db.File
+import org.kotlinlsp.index.db.file
+import org.kotlinlsp.index.db.id
+import org.kotlinlsp.index.db.putDeclarations
+import org.kotlinlsp.index.db.setFile
 
 fun indexKtFile(project: Project, ktFile: KtFile, db: Database) {
     val newFile = File.fromKtFile(ktFile, project, indexed = true)
 
-    // Check if skipping the indexing of that file
     val existingFile = db.file(newFile.path)
     if (
         File.shouldBeSkipped(existingFile = existingFile, newFile = newFile) &&
-        existingFile?.indexed == true  // Already indexed
+        existingFile?.indexed == true
     ) return
 
-    // Remove declarations for this file first
     existingFile?.declarationKeys?.let {
         db.declarationsDb.remove(it)
     }
 
-    // Get declarations metadata, from the syntax alone. Resolving types here (to record return types) analysed every
-    // changed file at startup, and the file being edited while the user typed, where it raced with the edits and left
-    // the compiler with a stale view of the file ("Classifier was found in KtFile but was not found in FirFile").
     val declarations = project.read {
         val list = mutableListOf<Declaration>()
         ktFile.accept(object : KtTreeVisitorVoid() {
             override fun visitDeclaration(dcl: KtDeclaration) {
-                val record = declarationRecord(newFile.path, dcl) ?: return
-                list.add(record)
+                val record = declarationRecord(newFile.path, dcl)
+                if (record != null) list.add(record)
                 super.visitDeclaration(dcl)
             }
         })
-        return@read list
+        list
     }
 
-    // Save declarations
     db.putDeclarations(declarations)
 
-    // Update the file timestamp, package and declaration names
     newFile.declarationKeys.addAll(declarations.map { it.id() })
     db.setFile(newFile)
 }
 
-/** The type as written, for completion's labels; an inferred type is left out, except a block body's `Unit`. */
 private fun KtCallableDeclaration.writtenType(): String = typeReference?.text
     ?: if (this is KtNamedFunction && hasBlockBody()) "Unit" else ""
 
@@ -99,6 +98,33 @@ private fun declarationRecord(path: String, dcl: KtDeclaration): Declaration? {
             )
         }
 
+        is KtObjectDeclaration -> {
+            if (dcl.isObjectLiteral() || dcl.isCompanion()) return null
+            Declaration.Class(
+                name = name,
+                isTopLevel = dcl.isTopLevel(),
+                isPrivate = dcl.isPrivate() || dcl.isProtected(),
+                type = Declaration.Class.Type.OBJECT,
+                fqName = dcl.fqName?.asString() ?: "",
+                file = path,
+                startOffset = startOffset,
+                endOffset = endOffset
+            )
+        }
+
+        is KtTypeAlias -> {
+            Declaration.Class(
+                name = name,
+                isTopLevel = dcl.isTopLevel(),
+                isPrivate = dcl.isPrivate() || dcl.isProtected(),
+                type = Declaration.Class.Type.TYPE_ALIAS,
+                fqName = dcl.fqName?.asString() ?: "",
+                file = path,
+                startOffset = startOffset,
+                endOffset = endOffset
+            )
+        }
+
         is KtClass -> {
             if (dcl is KtEnumEntry) {
                 return Declaration.EnumEntry(
@@ -111,16 +137,12 @@ private fun declarationRecord(path: String, dcl: KtDeclaration): Declaration? {
                 )
             }
 
-            val type = if (dcl.isEnum()) {
-                Declaration.Class.Type.ENUM_CLASS
-            } else if (dcl.isAnnotation()) {
-                Declaration.Class.Type.ANNOTATION_CLASS
-            } else if (dcl.isInterface()) {
-                Declaration.Class.Type.INTERFACE
-            } else if (dcl.isAbstract()) {
-                Declaration.Class.Type.ABSTRACT_CLASS
-            } else {
-                Declaration.Class.Type.CLASS
+            val type = when {
+                dcl.isEnum() -> Declaration.Class.Type.ENUM_CLASS
+                dcl.isAnnotation() -> Declaration.Class.Type.ANNOTATION_CLASS
+                dcl.isInterface() -> Declaration.Class.Type.INTERFACE
+                dcl.isAbstract() -> Declaration.Class.Type.ABSTRACT_CLASS
+                else -> Declaration.Class.Type.CLASS
             }
 
             Declaration.Class(
@@ -138,7 +160,7 @@ private fun declarationRecord(path: String, dcl: KtDeclaration): Declaration? {
         is KtParameter -> {
             if (!dcl.hasValOrVar()) return null
             val constructor = dcl.parentOfType<KtPrimaryConstructor>() ?: return null
-            val clazz = constructor.parentOfType<KtClass>() ?: return null
+            val clazz = constructor.parentOfType<KtClassOrObject>() ?: return null
 
             Declaration.Field(
                 name,
@@ -150,24 +172,28 @@ private fun declarationRecord(path: String, dcl: KtDeclaration): Declaration? {
                 endOffset,
                 dcl.writtenType(),
                 clazz.fqName?.asString() ?: "",
+                isPrivate = dcl.isPrivate() || dcl.isProtected(),
             )
         }
 
         is KtProperty -> {
             if (dcl.isLocal) return null
-            val clazz = dcl.parentOfType<KtClass>() ?: return Declaration.Field(
-                name,
-                dcl.fqName?.asString() ?: "",
-                dcl.isExtensionDeclaration(),
-                dcl.isTopLevelKtOrJavaMember(),
-                path,
-                startOffset,
-                endOffset,
-                dcl.writtenType(),
-                "",
-                receiverFqName = dcl.receiverTypeReference?.getShortTypeText() ?: "",
-                isPrivate = dcl.isPrivate(),
-            )
+            val owner = dcl.parentOfType<KtClassOrObject>()
+            if (owner == null) {
+                return Declaration.Field(
+                    name,
+                    dcl.fqName?.asString() ?: "",
+                    dcl.isExtensionDeclaration(),
+                    dcl.isTopLevelKtOrJavaMember(),
+                    path,
+                    startOffset,
+                    endOffset,
+                    dcl.writtenType(),
+                    "",
+                    receiverFqName = dcl.receiverTypeReference?.getShortTypeText() ?: "",
+                    isPrivate = dcl.isPrivate(),
+                )
+            }
 
             Declaration.Field(
                 name,
@@ -178,14 +204,12 @@ private fun declarationRecord(path: String, dcl: KtDeclaration): Declaration? {
                 startOffset,
                 endOffset,
                 dcl.writtenType(),
-                clazz.fqName?.asString() ?: "",
+                owner.fqName?.asString() ?: "",
                 receiverFqName = dcl.receiverTypeReference?.getShortTypeText() ?: "",
                 isPrivate = dcl.isPrivate() || dcl.isProtected(),
             )
         }
 
-        else -> {
-            null
-        }
+        else -> null
     }
 }

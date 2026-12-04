@@ -5,7 +5,6 @@ import type { SyncService } from './syncService.ts';
 
 const GRADLE_FILES = '**/{build.gradle,build.gradle.kts,settings.gradle,settings.gradle.kts,gradle.properties,*.versions.toml}';
 
-/** Like Android Studio's "Gradle files have changed since last project sync" banner. */
 export function watchGradleFiles(service: SyncService): vscode.Disposable {
   const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(service.folder, GRADLE_FILES));
   let timer: NodeJS.Timeout | undefined;
@@ -46,10 +45,6 @@ export function watchGradleFiles(service: SyncService): vscode.Disposable {
   });
 }
 
-/**
- * Builds outside the extension (`./gradlew assembleDebug`) create generated source folders and R jars. Re-converting
- * the last model is cheap and adds them without a Gradle sync; it only restarts the server if modules.json changed.
- */
 export function watchBuildOutputs(service: SyncService): vscode.Disposable {
   const patterns = ['**/build/generated/*/*', '**/build/generated/*/*/*', '**/build/intermediates/*r_class_jar/**/R.jar'];
   const watchers = patterns.map((p) => vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(service.folder, p), false, true, true));

@@ -1,21 +1,24 @@
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import * as vscode from 'vscode';
 
 import { UsagesCodeLensProvider } from './codelens/usagesCodeLens.ts';
-import { log } from './log.ts';
+import { disposeLog, log } from './log.ts';
 import { KotlinServer } from './server/languageClient.ts';
 import { findAndroidRoot } from './sync/androidRoot.ts';
 import { appVariant, SyncService } from './sync/syncService.ts';
 import { watchBuildOutputs, watchGradleFiles } from './sync/watchers.ts';
 import { ServerStatusBar, StatusBar } from './ui/statusBar.ts';
 
-/** Returned from activate() for the end-to-end tests. */
 export interface KodaApi {
   syncService: SyncService | undefined;
   server: KotlinServer | undefined;
   codeLens: UsagesCodeLensProvider;
 }
+
+let activeServer: KotlinServer | undefined;
+let activeService: SyncService | undefined;
 
 export async function activate(context: vscode.ExtensionContext): Promise<KodaApi> {
   const lenses = new UsagesCodeLensProvider();
@@ -39,7 +42,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodaAp
     vscode.commands.registerCommand('kodaStudio.showLog', () => log().show()),
     vscode.commands.registerCommand('kodaStudio.restartServer', withService(() => server?.restart())),
     vscode.commands.registerCommand('kodaStudio.rebuildIndex', withService(() => server?.rebuildIndex())),
-    // IntelliJ's smart completion: only suggestions of the expected type.
+
     vscode.commands.registerCommand('kodaStudio.smartCompletion', async () => {
       await server?.requestSmartCompletion();
       await vscode.commands.executeCommand('editor.action.triggerSuggest');
@@ -50,6 +53,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodaAp
   );
   const api: KodaApi = { syncService: service, server, codeLens: lenses };
   if (!service || !server) return api;
+  activeService = service;
+  activeServer = server;
 
   log().info(`Android Gradle project: ${service.root}`);
   void warnAboutOtherKotlinServers();
@@ -62,36 +67,41 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodaAp
     server,
     service.onDidSync(() => {
       lenses.onSynced();
-      // The server reads modules.json and indexes generated folders only at startup.
       void (server.state === 'stopped' ? server.start() : server.restart()).catch(() => undefined);
     }),
   );
 
   if (!service.lastModel()) {
-    // First open: Android Studio syncs right away too. The setup prompt in ensureConfigured asks first.
     void service.sync({ reason: 'first open' });
     return api;
   }
-  // Rewrites modules.json if the converter changed since the last sync; that event starts the server.
   service.refreshFromModel('startup');
-  void server.start().catch(() => undefined);
   if (service.missingLibraries > 0) {
-    // After a Gradle upgrade the old version's transformed AAR jars are deleted: every AndroidX and Hilt reference
-    // was unresolved while a "Gradle files have changed" toast went unnoticed. The sync's end restarts the server.
     log().warn(`${service.missingLibraries} libraries are missing from the Gradle cache; syncing again.`);
     void service.sync({ reason: 'libraries missing from the Gradle cache' });
-  } else if (gradleFilesNewerThan(service.root, service.modelFile)) {
-    const syncNow = 'Sync Now';
-    void vscode.window.showInformationMessage('Gradle files have changed since the last Android sync.', syncNow).then((choice) => {
-      if (choice === syncNow) void service.sync({ reason: 'Gradle files changed while closed' });
+  } else {
+    void server.start().catch(() => undefined);
+    void gradleFilesNewerThan(service.root, service.modelFile).then((newer) => {
+      if (!newer) return;
+      const syncNow = 'Sync Now';
+      void vscode.window.showInformationMessage('Gradle files have changed since the last Android sync.', syncNow).then((choice) => {
+        if (choice === syncNow) void service.sync({ reason: 'Gradle files changed while closed' });
+      });
     });
   }
   return api;
 }
 
-export function deactivate(): void {}
+export async function deactivate(): Promise<void> {
+  const server = activeServer;
+  const service = activeService;
+  activeServer = undefined;
+  activeService = undefined;
+  await server?.stop();
+  await service?.shutdown();
+  disposeLog();
+}
 
-/** JetBrains' Kotlin extensions start their own server for the same files, so diagnostics and completions double. */
 async function warnAboutOtherKotlinServers(): Promise<void> {
   const others = ['jetbrains.kotlin-server', 'jetbrains.intellij-server'].filter((id) => vscode.extensions.getExtension(id));
   if (others.length === 0) return;
@@ -144,10 +154,6 @@ async function statusMenu(service: SyncService): Promise<void> {
   else await vscode.commands.executeCommand(picked.command);
 }
 
-/**
- * Android Studio's Invalidate Caches: start again from a clean state, to test or to get out of a bad one. Either the
- * Kotlin index only, or also the synced Gradle model (a first sync again, then indexing everything).
- */
 async function clearCaches(service: SyncService, server: KotlinServer): Promise<void> {
   const index = { label: '$(database) Kotlin index', description: 'Re-index the project and libraries; keeps the Gradle sync', detail: server.indexDir };
   const all = { label: '$(clear-all) Kotlin index and Gradle sync', description: 'As a first open: sync with Gradle, then index everything', detail: service.dataDir };
@@ -158,23 +164,21 @@ async function clearCaches(service: SyncService, server: KotlinServer): Promise<
   log().info(`Cleared the Kotlin index at ${server.indexDir}`);
   if (service.running) {
     service.cancel();
-    await service.sync({ reason: 'cancelled' }).catch(() => undefined);
+    await service.waitForIdle();
   }
   if (picked === all) {
     service.clearData();
     log().info(`Cleared the Gradle sync data at ${service.dataDir}`);
-    // The sync's end starts the server (onDidSync).
     await service.sync({ reason: 'caches cleared' });
     return;
   }
   await server.start();
 }
 
-/** Whether a build script or the version catalog changed after the model was written. */
-function gradleFilesNewerThan(root: string, modelFile: string): boolean {
+async function gradleFilesNewerThan(root: string, modelFile: string): Promise<boolean> {
   let modelTime: number;
   try {
-    modelTime = fs.statSync(modelFile).mtimeMs;
+    modelTime = (await fsp.stat(modelFile)).mtimeMs;
   } catch {
     return true;
   }
@@ -186,7 +190,7 @@ function gradleFilesNewerThan(root: string, modelFile: string): boolean {
     visited++;
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = await fsp.readdir(dir, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -196,9 +200,9 @@ function gradleFilesNewerThan(root: string, modelFile: string): boolean {
         if (!entry.name.startsWith('.') && entry.name !== 'build' && entry.name !== 'node_modules' && entry.name !== 'src') stack.push(full);
       } else if (names.has(entry.name) || entry.name.endsWith('.versions.toml')) {
         try {
-          if (fs.statSync(full).mtimeMs > modelTime) return true;
+          if ((await fsp.stat(full)).mtimeMs > modelTime) return true;
         } catch {
-          // ignore files that vanished
+
         }
       }
     }

@@ -1,15 +1,6 @@
-/*
- * Copyright 2026  Koda Studio contributors
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.analysis.services
 
+import com.github.benmanes.caffeine.cache.Caffeine
 import com.intellij.lang.java.JavaLanguage
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.StandardFileSystems
@@ -29,35 +20,25 @@ import java.io.File
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 
-/**
- * Real parameter names of Java library methods, where the compiler front end only has `p0`, `p1` (class files keep
- * names only as debug info): `observe(owner, observer)` instead of `observe(p0, p1)`, as Android Studio shows them.
- * From the class file's `MethodParameters` or local variable table, else from the library's sources (`-sources.jar`,
- * or the Android SDK's `sources/android-NN` for `android.jar`).
- */
 object LibraryParameterNames {
     private val PLACEHOLDER = Regex("p\\d+")
 
-    /** Library jar → its source roots (sources jars), from the module graph. */
     @Volatile private var sourcesByJar: Map<String, List<Path>> = emptyMap()
     private lateinit var project: Project
 
-    /** Class file url → method `name + descriptor` → parameter names. */
-    private val fromClassFiles = ConcurrentHashMap<String, Map<String, List<String>>>()
-    /** Source file url → parsed file, or null when there is none. */
-    private val sourceFiles = ConcurrentHashMap<String, Any>()
+    private val fromClassFiles = Caffeine.newBuilder().maximumSize(2_000).build<String, Map<String, List<String>>>()
+    private val sourceFiles = Caffeine.newBuilder().maximumSize(500).build<String, Any>()
     private val NONE = Any()
 
     fun setup(project: Project, sourcesByJar: Map<String, List<Path>>) {
         this.project = project
         this.sourcesByJar = sourcesByJar
-        fromClassFiles.clear()
-        sourceFiles.clear()
+        fromClassFiles.invalidateAll()
+        sourceFiles.invalidateAll()
     }
 
     fun isPlaceholder(name: String): Boolean = PLACEHOLDER.matches(name)
 
-    /** The names of [method]'s parameters when they were lost in compilation, else null. */
     fun namesOf(method: PsiMethod, count: Int): List<String>? {
         if (!::project.isInitialized) return null
         val classFile = method.containingFile?.virtualFile ?: return null
@@ -66,7 +47,7 @@ object LibraryParameterNames {
     }
 
     private fun fromClassFile(method: PsiMethod, classFile: VirtualFile, count: Int): List<String>? {
-        val table = fromClassFiles.computeIfAbsent(classFile.url) { readClassFile(classFile) }
+        val table = fromClassFiles.get(classFile.url) { readClassFile(classFile) } ?: return null
         val methodName = if (method.isConstructor) "<init>" else method.name
         val descriptor = runCatching { ClassUtil.getAsmMethodSignature(method) }.getOrNull()
         val names = descriptor?.let { table[methodName + it] }
@@ -74,14 +55,13 @@ object LibraryParameterNames {
         return names?.takeIf { it.size == count && it.none(::isPlaceholder) }
     }
 
-    /** Names from `MethodParameters`, else from the local variable table (methods with a body, compiled with `-g`). */
     private fun readClassFile(classFile: VirtualFile): Map<String, List<String>> {
         val result = HashMap<String, List<String>>()
         ClassReader(classFile.contentsToByteArray()).accept(object : ClassVisitor(Opcodes.API_VERSION) {
             override fun visitMethod(access: Int, name: String, descriptor: String, signature: String?, exceptions: Array<out String>?): MethodVisitor {
                 val arguments = Type.getArgumentTypes(descriptor)
                 val isStatic = access and Opcodes.ACC_STATIC != 0
-                // Local variable slot of each argument.
+
                 val slots = IntArray(arguments.size)
                 var slot = if (isStatic) 0 else 1
                 arguments.forEachIndexed { i, type -> slots[i] = slot; slot += type.size }
@@ -114,7 +94,7 @@ object LibraryParameterNames {
         val qualifiedName = outermost.qualifiedName ?: return null
         val relative = qualifiedName.replace('.', '/') + ".java"
         val source = sourceRootsFor(classFile).firstNotNullOfOrNull { root -> sourceFile(root, relative) } ?: return null
-        // The same class in the source, by its path of names from the outermost class.
+
         val path = generateSequence(containing) { it.containingClass }.map { it.name }.toList().reversed()
         var cls: PsiClass? = source.classes.firstOrNull { it.name == path.first() }
         for (name in path.drop(1)) cls = cls?.innerClasses?.firstOrNull { it.name == name }
@@ -128,7 +108,6 @@ object LibraryParameterNames {
         return match.parameterList.parameters.map { it.name }.takeIf { it.size == count && it.none(::isPlaceholder) }
     }
 
-    /** `Observer<? super T>` → `Observer`; `int[]` stays `int[]`; `T...` → `T[]`. */
     private fun shortType(text: String): String =
         text.replace(Regex("<.*>"), "").replace("...", "[]").substringAfterLast('.').trim()
 
@@ -138,17 +117,12 @@ object LibraryParameterNames {
         return roots + listOfNotNull(sdkSourcesDir(jar)?.path)
     }
 
-    /** android.jar's sources, installed with the SDK manager: `<sdk>/platforms/android-NN/android.jar` → `<sdk>/sources/android-NN`. */
     fun sdkSourcesDir(jarPath: String): File? {
         val android = File(jarPath).takeIf { it.name == "android.jar" } ?: return null
         val platform = android.parentFile ?: return null
         return File(platform.parentFile?.parentFile, "sources/${platform.name}").takeIf { it.isDirectory }
     }
 
-    /**
-     * The source of the class in [classFile] from its library's sources jar: `<Outer>.java` or `<Outer>.kt`, else the
-     * file of that package declaring it (a Kotlin file can be named apart from its classes). Name and text, or null.
-     */
     fun sourceTextFor(classFile: VirtualFile): Pair<String, String>? {
         val jar = classFile.path.substringBefore("!/")
         val entry = classFile.path.substringAfter("!/").removeSuffix(".class").substringBefore('$')
@@ -172,11 +146,6 @@ object LibraryParameterNames {
         return null
     }
 
-    /**
-     * Where packages start in a sources root: the root itself, or, in a Kotlin Multiplatform library's sources jar (all
-     * of Compose), its source sets (`commonMain/androidx/compose/…`). Android's first, as `actual` declarations live
-     * there, then the JVM's, then the shared ones. Without these, every Compose class was shown decompiled.
-     */
     private fun sourceSetRoots(base: VirtualFile?): List<VirtualFile> {
         if (base == null) return emptyList()
         val sourceSets = base.children.orEmpty().filter { it.isDirectory && it.name.endsWith("Main") }
@@ -193,7 +162,6 @@ object LibraryParameterNames {
         return listOf(base) + sourceSets
     }
 
-    /** The SDK source file of a class in android.jar, if the SDK's sources are installed. */
     fun sdkSourceFile(classFile: VirtualFile): File? {
         val dir = sdkSourcesDir(classFile.path.substringBefore("!/")) ?: return null
         val relative = classFile.path.substringAfter("!/").removeSuffix(".class").substringBefore('$') + ".java"
@@ -202,7 +170,7 @@ object LibraryParameterNames {
 
     private fun sourceFile(root: String, relative: String): PsiJavaFile? {
         val url = "$root!$relative"
-        val cached = sourceFiles.computeIfAbsent(url) {
+        val cached = sourceFiles.get(url) {
             val file = if (root.endsWith(".jar") || root.endsWith(".zip")) {
                 StandardFileSystems.jar()?.findFileByPath("$root!/$relative")
             } else {

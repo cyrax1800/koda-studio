@@ -1,15 +1,3 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- *
- * Modified 2026 by Koda Studio contributors.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.analysis.services
 
 import com.intellij.openapi.project.Project
@@ -47,16 +35,14 @@ class DeclarationProvider(
     override fun findFilesForFacade(facadeFqName: FqName): Collection<KtFile> =
         profile("findFilesForFacade") {
             if (facadeFqName.shortNameOrSpecial().isSpecial) return@profile emptyList()
-            // According to standalone platform, this does not work with classes with @JvmPackageName
+
             findFilesForFacadeByPackage(facadeFqName.parent())
                 .filter { it.javaFileFacadeFqName == facadeFqName }
         }
 
     override fun findInternalFilesForFacade(facadeFqName: FqName): Collection<KtFile> =
         profile("findInternalFilesForFacade") {
-            // We don't deserialize libraries from stubs so we can return empty here safely
-            // We don't take the KaBuiltinsModule into account for simplicity,
-            // that means we expect the kotlin stdlib to be included on the project
+
             emptyList()
         }
 
@@ -114,11 +100,6 @@ class DeclarationProvider(
             declarationsOf(callableId.packageName).properties[callableId.callableName].orEmpty()
         }
 
-    /**
-     * A package's declarations in [scope], read from its files once. Every query used to walk the whole PSI of every
-     * file in the package; on a large project that was most of a completion's time. A provider lives as long as its
-     * analysis session, which every edit replaces, so this can't go stale.
-     */
     private class PackageDeclarations(
         val classes: Map<ClassId, List<KtClassOrObject>>,
         val typeAliases: Map<ClassId, List<KtTypeAlias>>,
@@ -187,7 +168,6 @@ class DeclarationProviderMerger(private val project: Project) : KotlinDeclaratio
         }
 }
 
-/** One file's declarations that a declaration provider serves (see [fileDeclarations]). */
 private class FileDeclarations(
     val stamp: Long,
     val classes: List<Pair<ClassId, KtClassOrObject>>,
@@ -200,11 +180,6 @@ private class FileDeclarations(
 
 private val FILE_DECLARATIONS = com.intellij.openapi.util.Key.create<FileDeclarations>("org.kotlinlsp.fileDeclarations")
 
-/**
- * [file]'s top-level and member declarations, read once per version of the file and kept on it. Every module's
- * session has its own declaration provider, and each read the files of a package again: 40,000 lookups took 40 s
- * while usages were searched across many modules.
- */
 private fun fileDeclarations(file: KtFile): FileDeclarations {
     val stamp = file.modificationStamp
     file.getUserData(FILE_DECLARATIONS)?.takeIf { it.stamp == stamp }?.let { return it }

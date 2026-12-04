@@ -6,6 +6,7 @@
 !syntaxes/kotlin.tmLanguage.json
 !dist/extension.cjs
 !server/koda-sync.jar
+!server/koda-lsp
 !server/kotlin-lsp/**
 !gradle/koda.init.gradle
 !media/icon.png

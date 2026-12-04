@@ -10,9 +10,9 @@ export interface KodaConfig {
   variant: string | undefined;
   generateSources: GenerateSources;
   onGradleFileChange: 'ask' | 'always' | 'never';
-  /** When to stop the Gradle daemon after a sync. */
+
   stopGradleDaemon: 'afterFirstSync' | 'always' | 'never';
-  /** Stop the Gradle and Kotlin daemons our syncs started when the window closes. */
+
   stopDaemonsOnClose: boolean;
   librarySources: 'download' | 'cached' | 'off';
   androidSdkSources: boolean;
@@ -20,11 +20,11 @@ export interface KodaConfig {
     javaHome: string | undefined;
     jvmArgs: string[];
   };
-  /** Compose stability hints, warnings and hover. */
+
   composeStability: boolean;
-  /** Completed Kotlin calls pass their required arguments by name: `Text(text = …)`. */
+
   namedArguments: boolean;
-  /** Parameter names before call arguments: `literals`, `all` or `none`. */
+
   parameterNameHints: 'literals' | 'all' | 'none';
   codeLens: {
     enabled: boolean;
@@ -33,23 +33,8 @@ export interface KodaConfig {
   };
 }
 
-/** Settings were called `androidBridge.*` before the rename; values set there are still read for now. */
-const LEGACY_SECTION = 'androidBridge';
-
-function isSet(config: vscode.WorkspaceConfiguration, key: string): boolean {
-  const inspected = config.inspect(key);
-  return [inspected?.globalValue, inspected?.workspaceValue, inspected?.workspaceFolderValue].some((v) => v !== undefined);
-}
-
 export function readConfig(scope?: vscode.Uri): KodaConfig {
-  const current = vscode.workspace.getConfiguration('kodaStudio', scope);
-  const legacy = vscode.workspace.getConfiguration(LEGACY_SECTION, scope);
-  const c = {
-    get<T>(key: string, fallback?: T): T {
-      if (!isSet(current, key) && isSet(legacy, key)) return legacy.get<T>(key) as T;
-      return (fallback === undefined ? current.get<T>(key) : current.get<T>(key, fallback)) as T;
-    },
-  };
+  const c = vscode.workspace.getConfiguration('kodaStudio', scope);
   const text = (key: string) => {
     const value = c.get<string | null>(key);
     return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;

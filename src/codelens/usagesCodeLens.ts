@@ -1,7 +1,4 @@
-// "N usages" / "N implementations" lenses, computed through VS Code's reference and implementation providers,
-// which the Kotlin LSP serves. Lenses are resolved lazily, so only visible declarations cost a search.
-// Searches share the server with completion, so none starts while the user is typing.
-import fs from 'node:fs';
+import fs from 'node:fs/promises';
 import * as vscode from 'vscode';
 
 import { readConfig } from '../config.ts';
@@ -28,27 +25,60 @@ class UsageLens extends vscode.CodeLens {
   }
 }
 
-/** Results found shortly after a sync may come from an index that is still being built. */
 const INDEXING_GRACE_MS = 3 * 60_000;
-/** How long the user must stop typing before a reference search starts. */
 const SEARCH_QUIET_MS = 1500;
-/** How long the user must stop typing before the document symbols are requested. */
 const SYMBOLS_QUIET_MS = 500;
+const MAX_LENS_CACHE = 2000;
+const MAX_FILE_LINE_CACHE = 128;
 
 interface CacheEntry {
   command: vscode.Command;
   generation: number;
 }
 
+class LruCache<K, V> {
+  private readonly map = new Map<K, V>();
+  private readonly maxSize: number;
+
+  constructor(maxSize: number) {
+    this.maxSize = maxSize;
+  }
+
+  get(key: K): V | undefined {
+    const value = this.map.get(key);
+    if (value === undefined) return undefined;
+    this.map.delete(key);
+    this.map.set(key, value);
+    return value;
+  }
+
+  set(key: K, value: V): void {
+    this.map.delete(key);
+    this.map.set(key, value);
+    if (this.map.size > this.maxSize) {
+      const oldest = this.map.keys().next().value;
+      if (oldest !== undefined) this.map.delete(oldest);
+    }
+  }
+
+  delete(key: K): void {
+    this.map.delete(key);
+  }
+
+  clear(): void {
+    this.map.clear();
+  }
+}
+
 export class UsagesCodeLensProvider implements vscode.CodeLensProvider<UsageLens>, vscode.Disposable {
   private readonly changed = new vscode.EventEmitter<void>();
-  private readonly cache = new Map<string, CacheEntry>();
+  private readonly cache = new LruCache<string, CacheEntry>(MAX_LENS_CACHE);
+  private readonly fileLines = new LruCache<string, string[]>(MAX_FILE_LINE_CACHE);
   private readonly revalidating = new Set<string>();
   private readonly limiter = new Limiter(2);
   private readonly typing = new TypingTracker();
   private readonly disposables: vscode.Disposable[] = [this.typing];
   private syncedAt = Date.now();
-  /** Bumped on save: cached counts stay visible but are recomputed in the background. */
   private generation = 0;
 
   readonly onDidChangeCodeLenses = this.changed.event;
@@ -56,6 +86,7 @@ export class UsagesCodeLensProvider implements vscode.CodeLensProvider<UsageLens
   constructor() {
     this.disposables.push(
       vscode.workspace.onDidSaveTextDocument((document) => {
+        this.fileLines.delete(document.uri.toString());
         if (document.languageId === 'kotlin' || document.languageId === 'java') this.generation++;
       }),
       vscode.workspace.onDidChangeConfiguration((e) => {
@@ -64,7 +95,6 @@ export class UsagesCodeLensProvider implements vscode.CodeLensProvider<UsageLens
     );
   }
 
-  /** Called after a sync: the server re-imports, so earlier counts may be wrong. */
   onSynced(): void {
     this.syncedAt = Date.now();
     this.refresh();
@@ -72,15 +102,16 @@ export class UsagesCodeLensProvider implements vscode.CodeLensProvider<UsageLens
 
   refresh(): void {
     this.cache.clear();
+    this.fileLines.clear();
     this.changed.fire();
   }
 
   async provideCodeLenses(document: vscode.TextDocument, token: vscode.CancellationToken): Promise<UsageLens[]> {
     const config = readConfig(document.uri).codeLens;
     if (!config.enabled || document.uri.scheme !== 'file') return [];
-    // Project files only: a library's source opened by go to definition (kept in the index folder) gets none.
+
     if (!vscode.workspace.getWorkspaceFolder(document.uri)) return [];
-    // VS Code asks again after every edit and cancels the previous request, so this waits out a typing burst.
+
     if (!(await this.typing.quiet(SYMBOLS_QUIET_MS, token))) return [];
     const symbols = await vscode.commands.executeCommand<(vscode.DocumentSymbol | vscode.SymbolInformation)[] | undefined>(
       'vscode.executeDocumentSymbolProvider',
@@ -90,7 +121,7 @@ export class UsagesCodeLensProvider implements vscode.CodeLensProvider<UsageLens
     const targets = lensTargets(symbols as vscode.DocumentSymbol[], (line) =>
       line < document.lineCount ? document.lineAt(line).text : '',
     );
-    // Only the lenses on screen are resolved, so even a generated file of 5,000 constants is fine.
+
     if (config.maxSymbolsPerFile > 0 && targets.length > config.maxSymbolsPerFile) return [];
     const lenses: UsageLens[] = [];
     for (const target of targets) {
@@ -104,12 +135,11 @@ export class UsagesCodeLensProvider implements vscode.CodeLensProvider<UsageLens
       lens.command = cached.command;
       if (cached.generation !== this.generation) stale.push(lens);
     }
-    if (stale.length > 0) void this.revalidate(stale);
+    if (stale.length > 0) void this.revalidate(stale, token);
     return lenses;
   }
 
-  /** Recomputes counts cached before the last save while they stay on screen, then redraws if any changed. */
-  private async revalidate(lenses: UsageLens[]): Promise<void> {
+  private async revalidate(lenses: UsageLens[], token?: vscode.CancellationToken): Promise<void> {
     const mine = lenses.filter((lens) => !this.revalidating.has(lens.key));
     for (const lens of mine) this.revalidating.add(lens.key);
     let changed = false;
@@ -117,11 +147,12 @@ export class UsagesCodeLensProvider implements vscode.CodeLensProvider<UsageLens
       await Promise.all(
         mine.map((lens) =>
           this.limiter.run(async () => {
-            if (!(await this.typing.quiet(SEARCH_QUIET_MS))) return;
+            if (token?.isCancellationRequested) return;
+            if (!(await this.typing.quiet(SEARCH_QUIET_MS, token))) return;
             const visible = vscode.window.visibleTextEditors.some((e) => e.document.uri.toString() === lens.uri.toString());
             if (!visible) return;
             const before = this.cache.get(lens.key)?.command.title;
-            const command = await this.compute(lens).catch(() => undefined);
+            const command = await this.compute(lens, token).catch(() => undefined);
             if (command && command.title !== before) changed = true;
           }),
         ),
@@ -140,7 +171,7 @@ export class UsagesCodeLensProvider implements vscode.CodeLensProvider<UsageLens
     }
     try {
       const command = await this.limiter.run(async () =>
-        (await this.typing.quiet(SEARCH_QUIET_MS, token)) ? this.compute(lens) : undefined,
+        (await this.typing.quiet(SEARCH_QUIET_MS, token)) ? this.compute(lens, token) : undefined,
       );
       lens.command = command ?? { title: '…', command: '' };
     } catch (e) {
@@ -150,18 +181,23 @@ export class UsagesCodeLensProvider implements vscode.CodeLensProvider<UsageLens
     return lens;
   }
 
-  private async compute(lens: UsageLens): Promise<vscode.Command | undefined> {
+  private async compute(lens: UsageLens, token?: vscode.CancellationToken): Promise<vscode.Command | undefined> {
+    if (token?.isCancellationRequested) return undefined;
     const generation = this.generation;
     const position = lens.range.start;
     const providerCommand = lens.mode === 'usages' ? 'vscode.executeReferenceProvider' : 'vscode.executeImplementationProvider';
     const results =
       (await vscode.commands.executeCommand<(vscode.Location | vscode.LocationLink)[] | undefined>(providerCommand, lens.uri, position)) ??
       [];
-    const files = new Map<string, string[]>();
-    const locations = results.map(toLocation).filter((location) => {
-      if (location.uri.toString() === lens.uri.toString() && location.range.contains(position)) return false;
-      return lens.mode === 'implementations' || !isImportLine(lineText(location, files));
-    });
+    if (token?.isCancellationRequested) return undefined;
+    const locations: vscode.Location[] = [];
+    for (const raw of results) {
+      const location = toLocation(raw);
+      if (location.uri.toString() === lens.uri.toString() && location.range.contains(position)) continue;
+      if (lens.mode === 'implementations' || !isImportLine(await this.lineText(location))) {
+        locations.push(location);
+      }
+    }
     const command: vscode.Command = {
       title: lens.mode === 'usages' ? usagesTitle(locations.length) : implementationsTitle(locations.length),
       command: locations.length > 0 ? 'editor.action.showReferences' : '',
@@ -170,6 +206,24 @@ export class UsagesCodeLensProvider implements vscode.CodeLensProvider<UsageLens
     const maybeStillIndexing = locations.length === 0 && Date.now() - this.syncedAt < INDEXING_GRACE_MS;
     if (!maybeStillIndexing) this.cache.set(lens.key, { command, generation });
     return command;
+  }
+
+  private async lineText(location: vscode.Location): Promise<string> {
+    const line = location.range.start.line;
+    const key = location.uri.toString();
+    const open = vscode.workspace.textDocuments.find((d) => d.uri.toString() === key);
+    if (open) return line < open.lineCount ? open.lineAt(line).text : '';
+    if (location.uri.scheme !== 'file') return '';
+    let lines = this.fileLines.get(key);
+    if (!lines) {
+      try {
+        lines = (await fs.readFile(location.uri.fsPath, 'utf8')).split('\n');
+      } catch {
+        lines = [];
+      }
+      this.fileLines.set(key, lines);
+    }
+    return lines[line] ?? '';
   }
 
   dispose(): void {
@@ -182,25 +236,6 @@ function toLocation(value: vscode.Location | vscode.LocationLink): vscode.Locati
   return 'targetUri' in value ? new vscode.Location(value.targetUri, value.targetSelectionRange ?? value.targetRange) : value;
 }
 
-function lineText(location: vscode.Location, files: Map<string, string[]>): string {
-  const line = location.range.start.line;
-  const key = location.uri.toString();
-  const open = vscode.workspace.textDocuments.find((d) => d.uri.toString() === key);
-  if (open) return line < open.lineCount ? open.lineAt(line).text : '';
-  if (location.uri.scheme !== 'file') return '';
-  let lines = files.get(key);
-  if (!lines) {
-    try {
-      lines = fs.readFileSync(location.uri.fsPath, 'utf8').split('\n');
-    } catch {
-      lines = [];
-    }
-    files.set(key, lines);
-  }
-  return lines[line] ?? '';
-}
-
-/** Remembers when a Kotlin or Java document was last edited. */
 class TypingTracker implements vscode.Disposable {
   private lastEdit = 0;
   private readonly subscription = vscode.workspace.onDidChangeTextDocument((e) => {
@@ -209,13 +244,22 @@ class TypingTracker implements vscode.Disposable {
     }
   });
 
-  /** Resolves to true once no edit happened for `ms`, or to false when cancelled first. */
   async quiet(ms: number, token?: vscode.CancellationToken): Promise<boolean> {
     for (;;) {
       if (token?.isCancellationRequested) return false;
       const wait = this.lastEdit + ms - Date.now();
       if (wait <= 0) return true;
-      await new Promise((resolve) => setTimeout(resolve, wait));
+      const ok = await new Promise<boolean>((resolve) => {
+        let sub: vscode.Disposable | undefined;
+        const finish = (value: boolean) => {
+          clearTimeout(timer);
+          sub?.dispose();
+          resolve(value);
+        };
+        const timer = setTimeout(() => finish(true), wait);
+        sub = token?.onCancellationRequested(() => finish(false));
+      });
+      if (!ok) return false;
     }
   }
 
@@ -224,7 +268,6 @@ class TypingTracker implements vscode.Disposable {
   }
 }
 
-/** Runs at most `size` tasks at a time. */
 class Limiter {
   private active = 0;
   private readonly queue: (() => void)[] = [];

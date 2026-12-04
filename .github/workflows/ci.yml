@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - run: npm ci
+
+      - name: Build and test sidecar
+        run: cd sidecar && ./gradlew test assemble --no-daemon
+
+      - name: Build native C++ accelerators
+        run: KODA_PORTABLE=1 npm run build:native
+
+      - name: Build and test Kotlin LSP
+        run: |
+          npm run build:lsp
+          cd lsp && ./gradlew :app:test \
+            --tests "org.kotlinlsp.CallSnippets" \
+            --tests "org.kotlinlsp.CompilerPlugins" \
+            --tests "org.kotlinlsp.DotCompletionTest" \
+            --tests "org.kotlinlsp.FilesFromDisk" \
+            --tests "org.kotlinlsp.FriendModules" \
+            --tests "org.kotlinlsp.JavaReferences" \
+            --tests "org.kotlinlsp.LibraryResolution" \
+            --tests "org.kotlinlsp.ModuleDependents" \
+            --tests "org.kotlinlsp.RealTimeDiagnostics" \
+            --tests "org.kotlinlsp.ThreadSafeJavaFileManagerTest" \
+            --tests "org.kotlinlsp.UriToPath" \
+            --tests "org.kotlinlsp.index.*" \
+            --no-daemon
+
+      - name: Typecheck, test, and bundle extension
+        run: |
+          npm run typecheck
+          npm test
+          node esbuild.mjs --production
+
+      - name: Check Zed extension
+        run: cd zed && cargo check

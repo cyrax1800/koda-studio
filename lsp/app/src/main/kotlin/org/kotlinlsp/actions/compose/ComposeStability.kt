@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Koda Studio contributors
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.actions.compose
 
 import org.jetbrains.kotlin.analysis.api.KaSession
@@ -32,10 +22,6 @@ import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtParameter
 import org.jetbrains.kotlin.psi.psiUtil.collectDescendantsOfType
 
-/**
- * Compose stability, worked out live as the Compose compiler does it (`STABLE`, `RUNTIME`, `UNSTABLE`). A composable is skippable when it is restartable and all its
- * parameters are stable.
- */
 enum class StabilityKind { STABLE, RUNTIME, UNSTABLE }
 
 class Stability(val kind: StabilityKind, val reason: String) {
@@ -57,7 +43,6 @@ private val STABILITY_INFERRED = ClassId.fromString("androidx/compose/runtime/in
 
 private fun KaNamedClassSymbol?.isValueClass() = this != null && (isInline || annotations.contains(ClassId.fromString("kotlin/jvm/JvmInline")))
 
-/** Types that are stable by definition. */
 private val KNOWN_STABLE = setOf(
     "kotlin.String", "kotlin.Boolean", "kotlin.Char", "kotlin.Byte", "kotlin.Short", "kotlin.Int", "kotlin.Long",
     "kotlin.Float", "kotlin.Double", "kotlin.UByte", "kotlin.UShort", "kotlin.UInt", "kotlin.ULong", "kotlin.Unit",
@@ -67,11 +52,9 @@ private val KNOWN_STABLE = setOf(
     "kotlinx.datetime.LocalDate", "kotlinx.datetime.LocalDateTime", "kotlinx.datetime.LocalTime",
 )
 
-/** Stable when their type arguments are. */
 private val KNOWN_STABLE_GENERIC = setOf("kotlin.Pair", "kotlin.Triple", "kotlin.Result", "kotlin.Comparator", "dagger.Lazy")
 private val IMMUTABLE_COLLECTIONS = FqName("kotlinx.collections.immutable")
 
-/** Read-only interfaces that may still be backed by mutable collections. */
 private val STANDARD_COLLECTIONS = FqName("kotlin.collections")
 
 fun KaSession.composablesIn(ktFile: KtFile): List<ComposableStability> {
@@ -82,7 +65,7 @@ fun KaSession.composablesIn(ktFile: KtFile): List<ComposableStability> {
 fun KaSession.composableStability(function: KtNamedFunction, inferencer: StabilityInferencer = StabilityInferencer()): ComposableStability? {
     val symbol = function.symbol as? KaNamedFunctionSymbol ?: return null
     if (COMPOSABLE !in symbol.annotations) return null
-    // Only Unit-returning composables with a body restart on their own; inline and abstract ones don't.
+
     val restartable = symbol.returnType.isUnitType && !symbol.isInline && function.hasBody() &&
         symbol.modality != KaSymbolModality.ABSTRACT && NOT_RESTARTABLE.none { it in symbol.annotations }
     val parameters = function.valueParameters.map { it to inferencer.stabilityOf(this, it.symbol.returnType) }
@@ -91,7 +74,7 @@ fun KaSession.composableStability(function: KtNamedFunction, inferencer: Stabili
 }
 
 class StabilityInferencer {
-    /** Non-generic classes, which make up most parameters, are worked out once per file. */
+
     private val classCache = HashMap<ClassId, Stability>()
 
     fun stabilityOf(session: KaSession, type: KaType): Stability = with(session) { infer(type, depth = 0, visiting = HashSet()) }
@@ -128,8 +111,7 @@ class StabilityInferencer {
         if (symbol.modality != KaSymbolModality.FINAL) {
             return Stability(StabilityKind.RUNTIME, "${symbol.modality.name.lowercase()} class `$name`, its subclass is checked at runtime")
         }
-        // A library class counts when it was compiled with Compose, which stamps it with @StabilityInferred (its
-        // stability then follows from its fields, as for project classes), or when it's a value class.
+
         if (symbol.origin == KaSymbolOrigin.LIBRARY && STABILITY_INFERRED !in symbol.annotations && !(symbol as? KaNamedClassSymbol).isValueClass()) {
             return Stability(StabilityKind.UNSTABLE, "`$name` comes from a library compiled without Compose")
         }
@@ -145,12 +127,11 @@ class StabilityInferencer {
         return result
     }
 
-    /** A class from the project: stable when it holds only stable `val`s. */
     private fun KaSession.inferClass(symbol: KaClassSymbol, type: KaClassType, depth: Int, visiting: MutableSet<ClassId>): Stability {
         val arguments: Map<KaTypeParameterSymbol, KaType?> = ((symbol as? KaNamedClassSymbol)?.typeParameters ?: emptyList()).zip(type.typeArguments.map { it.type }).toMap()
         var runtime: Stability? = null
         for (property in symbol.memberScope.callables.filterIsInstance<KaPropertySymbol>()) {
-            // Only state stored in the object counts; computed properties hold nothing.
+
             if ((property as? KaKotlinPropertySymbol)?.hasBackingField == false) continue
             val propertyName = property.name.asString()
             if (!property.isVal) return Stability(StabilityKind.UNSTABLE, "has mutable property `$propertyName`")
@@ -176,7 +157,6 @@ class StabilityInferencer {
         return Stability(StabilityKind.STABLE, reason)
     }
 
-    /** Annotations that are themselves marked `@StableMarker` (custom stability annotations). */
     private fun KaSession.hasStableMarkerAnnotation(symbol: KaClassSymbol): Boolean = symbol.annotations.any { annotation ->
         val annotationClass = annotation.classId?.let { findClass(it) } ?: return@any false
         STABLE_MARKERS.any { it in annotationClass.annotations }

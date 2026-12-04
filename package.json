@@ -2,7 +2,8 @@
   "name": "koda-studio",
   "displayName": "Koda Studio",
   "description": "Kotlin & Android development for VS Code, like Android Studio: its own Kotlin language server with completion, navigation, references, errors as you type, Optimize Imports and Reformat Code across Gradle modules.",
-  "version": "0.1.1",
+  "version": "0.2.0",
+  "repository": "https://github.com/cyrax1800/koda-studio",
   "publisher": "koda-studio",
   "icon": "media/icon.png",
   "galleryBanner": {
@@ -10,10 +11,10 @@
     "theme": "dark"
   },
   "private": true,
-  "license": "UNLICENSED",
+  "license": "Apache-2.0",
   "type": "module",
   "engines": {
-    "vscode": "^1.90.0"
+    "vscode": "^1.91.0"
   },
   "categories": [
     "Programming Languages"
@@ -206,7 +207,7 @@
           ],
           "default": null,
           "scope": "machine-overridable",
-          "markdownDescription": "JDK 17+ that runs the Kotlin language server. Leave empty to use the same JDK as the Gradle sync."
+          "markdownDescription": "JDK 21+ that runs the Kotlin 2.5.0 language server. Leave empty to use the same JDK as the Gradle sync (Gradle sync requires JDK 17+ / 21+)."
         },
         "kodaStudio.server.jvmArgs": {
           "type": "array",
@@ -300,24 +301,24 @@
     "build": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
     "build:sidecar": "cd sidecar && ./gradlew assemble -q",
+    "build:native": "sh native/build-wordindex.sh && sh native/build-proxy.sh",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "package": "npm run build:sidecar && npm run build:lsp && node esbuild.mjs --production && vsce package --no-dependencies --allow-missing-repository",
+    "package": "npm run build:sidecar && npm run build:native && npm run build:lsp && node esbuild.mjs --production && vsce package --no-dependencies --allow-missing-repository --skip-license",
     "test:e2e": "npm run build && node test/e2e/run.mjs",
-    "test:e2e:tiket": "npm run build && node test/e2e/run.mjs ~/Projects/Android/tiketandroid --pass both",
     "build:lsp": "cd lsp && ./gradlew installDist -q && rm -rf ../server/kotlin-lsp && cp -R app/build/install/kotlin-lsp ../server/kotlin-lsp",
     "install:zed": "sh tools/install-zed.sh"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
-    "@types/vscode": "^1.90.0",
-    "@vscode/test-electron": "^2.5.2",
-    "@vscode/vsce": "^3.0.0",
-    "esbuild": "^0.25.0",
-    "typescript": "^5.8.0",
-    "vitest": "^3.0.0"
+    "@types/node": "^26.6.11",
+    "@types/vscode": "1.91.0",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   },
   "dependencies": {
-    "vscode-languageclient": "^9.0.1"
+    "vscode-languageclient": "^12.0.0"
   }
 }

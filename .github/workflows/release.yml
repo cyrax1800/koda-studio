@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: darwin-arm64
+            zed_bundle: true
+          - os: ubuntu-24.04
+            target: linux-x64
+            zed_bundle: true
+          - os: windows-latest
+            target: win32-x64
+            zed_bundle: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Read version
+        id: meta
+        shell: bash
+        run: |
+          ver=$(node -p "require('./package.json').version")
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build sidecar
+        shell: bash
+        run: cd sidecar && ./gradlew assemble --no-daemon -q
+
+      - name: Build native C++ accelerators
+        if: runner.os != 'Windows'
+        shell: bash
+        run: KODA_PORTABLE=1 npm run build:native
+
+      - name: Build Kotlin LSP
+        shell: bash
+        run: |
+          cd lsp && ./gradlew installDist --no-daemon -q
+          cd ..
+          rm -rf server/kotlin-lsp
+          cp -R lsp/app/build/install/kotlin-lsp server/kotlin-lsp
+
+      - name: Bundle extension and package VSIX
+        shell: bash
+        run: |
+          mkdir -p dist-release
+          node esbuild.mjs --production
+          npx vsce package \
+            --target "${{ matrix.target }}" \
+            --no-dependencies \
+            --allow-missing-repository \
+            --skip-license \
+            -o "dist-release/koda-studio-${{ steps.meta.outputs.version }}-${{ matrix.target }}.vsix"
+
+      - name: Package Zed release archive
+        if: matrix.zed_bundle == true
+        shell: bash
+        run: |
+          stage="dist-release/koda-studio-zed-${{ steps.meta.outputs.version }}-${{ matrix.target }}"
+          mkdir -p "$stage/bin" "$stage/dist" "$stage/gradle" "$stage/server"
+          cp server/koda-lsp "$stage/bin/koda-lsp"
+          cp server/koda-sync.jar "$stage/server/koda-sync.jar"
+          cp -R server/kotlin-lsp "$stage/server/kotlin-lsp"
+          cp gradle/koda.init.gradle "$stage/gradle/koda.init.gradle"
+          cp dist/zed-launcher.cjs "$stage/dist/zed-launcher.cjs"
+          cp -R zed "$stage/zed"
+          rm -rf "$stage/zed/target"
+          cp THIRD_PARTY_NOTICES.md "$stage/THIRD_PARTY_NOTICES.md"
+          tar -czf "${stage}.tar.gz" -C dist-release "$(basename "$stage")"
+          rm -rf "$stage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish:
+    needs: [build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            ver=$(node -p "require('./package.json').version")
+            echo "name=v${ver}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: Koda Studio ${{ steps.tag.outputs.name }}
+          generate_release_notes: true
+          files: artifacts/*
+          body: |
+            ### VS Code
+
+            Download the `.vsix` matching your platform (`darwin-arm64`, `linux-x64`, or `win32-x64`) and install it:
+
+            ```bash
+            code --install-extension koda-studio-<version>-<platform>.vsix
+            ```
+
+            ### Zed
+
+            Download `koda-studio-zed-<version>-<platform>.tar.gz`, extract it to `~/.koda-studio`, then run **zed: install dev extension** on `~/.koda-studio/zed`:
+
+            ```bash
+            mkdir -p ~/.koda-studio
+            tar -xzf koda-studio-zed-<version>-<platform>.tar.gz --strip-components=1 -C ~/.koda-studio
+            ```

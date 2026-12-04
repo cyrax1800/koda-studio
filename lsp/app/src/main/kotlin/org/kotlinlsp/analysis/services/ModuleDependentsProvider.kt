@@ -1,15 +1,3 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- *
- * Modified 2026 by Koda Studio contributors.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.analysis.services
 
 import com.intellij.util.containers.ContainerUtil.createConcurrentSoftMap
@@ -27,12 +15,8 @@ class ModuleDependentsProvider: KotlinModuleDependentsProviderBase() {
         this.modules = modules
     }
 
-    /** Every module in the graph; [modules] holds only the roots, which hid the dependents of inner modules. */
     private val allModules: List<KaModule> by lazy { modules.asFlatSequence().map { it.kaModule }.toList() }
 
-    // Merged per key: `Map + Map` kept only the last module's dependents, so an edit in a shared module (core:model)
-    // left most of its dependents' analysis sessions stale ("An analysis session acquired via `getAnalysisSession`
-    // must be valid").
     private val directDependentsByKtModule: Map<KaModule, Set<KaModule>> by lazy {
         buildDependentsMap(allModules) { it.allDirectDependencies() }
     }

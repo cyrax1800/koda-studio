@@ -1,15 +1,3 @@
-// Koda Studio init script. Passed with --init-script by koda-sync during the model build only.
-//
-// Registers the tooling model "koda.sync.KodaExtras" in every project. For the requested
-// variant it reports what Android Studio's v2 models leave out:
-//   * the external compile classpath as the compiler sees it ("android-classes-jar", which includes AAR R classes),
-//   * project dependencies,
-//   * Kotlin compiler options and compiler plugins,
-//   * which source-generation tasks exist.
-// Plain JVM projects (java / kotlin-jvm) get their source sets and classpaths from here as well.
-//
-// Everything is duck-typed so that neither AGP nor KGP needs to be on this script's classpath.
-
 import groovy.json.JsonOutput
 import org.gradle.api.Plugin
 import org.gradle.api.Project
@@ -24,6 +12,7 @@ import org.gradle.tooling.provider.model.ParameterizedToolingModelBuilder
 import org.gradle.tooling.provider.model.ToolingModelBuilderRegistry
 
 import javax.inject.Inject
+import java.util.concurrent.ConcurrentHashMap
 
 interface KodaExtrasParameter {
     String getVariant()
@@ -42,12 +31,48 @@ class KodaExtrasBuilder implements ParameterizedToolingModelBuilder<KodaExtrasPa
     static final String MODEL_NAME = 'koda.sync.KodaExtras'
     static final Attribute<String> ARTIFACT_TYPE = Attribute.of('artifactType', String)
     static final List<String> ANDROID_PLUGINS = [
-        'com.android.application', 'com.android.library', 'com.android.dynamic-feature', 'com.android.test',
+        'com.android.application',
+        'com.android.library',
+        'com.android.dynamic-feature',
+        'com.android.test',
+        'com.android.kotlin.multiplatform.library',
+        'com.android.fused-library',
     ]
-    static final List<String> GENERATION_TASKS = [
-        'generate%sBuildConfig', 'generate%sRFile', 'process%sResources', 'dataBindingGenBaseClasses%s',
-        'compile%sAidl', 'generate%sSources', 'ksp%sKotlin', 'kapt%sKotlin',
+    static final String KMP_ANDROID_PLUGIN = 'com.android.kotlin.multiplatform.library'
+    static final String KMP_PLUGIN = 'org.jetbrains.kotlin.multiplatform'
+    static final List<String> ANDROID_GENERATION_TASKS = [
+        'generate%sBuildConfig',
+        'generate%sRFile',
+        'process%sResources',
+        'compile%sLibraryResources',
+        'dataBindingGenBaseClasses%s',
+        'compile%sAidl',
+        'generate%sSources',
+        'generate%sUnitTestSources',
+        'generate%sAndroidTestSources',
+        'generate%sTestFixturesSources',
+        'ksp%sKotlin',
+        'kapt%sKotlin',
+        'ksp%sUnitTestKotlin',
+        'kapt%sUnitTestKotlin',
+        'ksp%sAndroidTestKotlin',
+        'kapt%sAndroidTestKotlin',
+        'ksp%sTestFixturesKotlin',
+        'kapt%sTestFixturesKotlin',
     ]
+    static final List<String> JVM_GENERATION_TASKS = [
+        'kspKotlin',
+        'kaptKotlin',
+        'kspTestKotlin',
+        'kaptTestKotlin',
+        'kspKotlinJvm',
+        'kspTestKotlinJvm',
+        'kspCommonMainKotlinMetadata',
+        'generateProto',
+        'generateTestProto',
+    ]
+    private static final Map<Object, Set<String>> REQUESTED_SOURCES_BY_BUILD =
+        Collections.synchronizedMap(new WeakHashMap<Object, Set<String>>())
 
     boolean canBuild(String modelName) { modelName == MODEL_NAME }
 
@@ -61,13 +86,24 @@ class KodaExtrasBuilder implements ParameterizedToolingModelBuilder<KodaExtrasPa
 
     private static Object build(Project project, String variant) {
         def problems = []
-        def result = [projectPath: project.path, problems: problems]
+        def result = [
+            projectPath: project.path,
+            buildPath: buildPathOf(project),
+            gradleVersion: safe { project.gradle.gradleVersion },
+            problems: problems,
+        ]
         try {
-            // Defaults to the Kotlin Gradle plugin version; used when no explicit languageVersion is configured.
-            result.kotlinPluginVersion = safe { project.extensions.findByName('kotlin')?.coreLibrariesVersion }
+            result.kotlinPluginVersion = detectKotlinPluginVersion(project)
             if (ANDROID_PLUGINS.any { project.pluginManager.hasPlugin(it) }) {
                 result.kind = 'android'
-                if (variant != null) buildAndroid(project, variant, result, problems)
+                if (variant != null) {
+                    buildAndroid(project, variant, result, problems)
+                } else if (project.pluginManager.hasPlugin(KMP_ANDROID_PLUGIN)) {
+                    buildKmpAndroid(project, result, problems)
+                }
+            } else if (project.pluginManager.hasPlugin(KMP_PLUGIN)) {
+                result.kind = 'jvm'
+                buildKmp(project, result, problems)
             } else if (project.extensions.findByName('sourceSets') != null) {
                 result.kind = 'jvm'
                 buildJvm(project, result, problems)
@@ -80,13 +116,31 @@ class KodaExtrasBuilder implements ParameterizedToolingModelBuilder<KodaExtrasPa
         new KodaExtrasModel(JsonOutput.toJson(result))
     }
 
+    private static Object detectKotlinPluginVersion(Project project) {
+        safe { project.extensions.findByName('kotlin')?.coreLibrariesVersion }
+            ?: safe { project.extensions.findByName('android')?.extensions?.findByName('kotlin')?.coreLibrariesVersion }
+    }
+
     private static void buildAndroid(Project project, String variant, Map result, List problems) {
         String v = capitalize(variant)
         result.variant = variant
         def components = [:]
-        [main: '', unitTest: 'UnitTest', androidTest: 'AndroidTest'].each { kind, suffix ->
+        Boolean hasAndroidTests = null
+        [main: '', unitTest: 'UnitTest', androidTest: 'AndroidTest', testFixtures: 'TestFixtures'].each { kind, suffix ->
             Configuration configuration = project.configurations.findByName("${variant}${suffix}CompileClasspath")
             if (configuration == null) return
+            if (kind == 'androidTest') {
+                if (hasAndroidTests == null) hasAndroidTests = hasAndroidTestSources(project)
+                if (!hasAndroidTests) {
+                    components[kind] = [
+                        configuration: configuration.name,
+                        libraries: [],
+                        projectDependencies: [],
+                        kotlin: null,
+                    ]
+                    return
+                }
+            }
             def component = [:]
             component.configuration = configuration.name
             component.libraries = externalLibraries(configuration, ['android-classes-jar', 'jar'], problems)
@@ -94,10 +148,109 @@ class KodaExtrasBuilder implements ParameterizedToolingModelBuilder<KodaExtrasPa
             component.kotlin = kotlinOptions(project, "compile${v}${suffix}Kotlin", problems)
             components[kind] = component
         }
+        if (components.isEmpty() && project.pluginManager.hasPlugin(KMP_ANDROID_PLUGIN)) {
+            buildKmpAndroid(project, result, problems)
+            return
+        }
         result.components = components
         downloadSources(project, components, problems)
         def names = project.tasks.names
-        result.tasks = GENERATION_TASKS.collect { String.format(it, v) }.findAll { names.contains(it) }
+        result.tasks = ANDROID_GENERATION_TASKS.collect { String.format(it, v) }.findAll { names.contains(it) }
+    }
+
+    private static void buildKmpAndroid(Project project, Map result, List problems) {
+        def components = [:]
+        def specs = [
+            [kind: 'main', config: 'androidCompileClasspath', task: 'compileAndroidMain'],
+            [kind: 'unitTest', config: 'androidHostTestCompileClasspath', task: 'compileAndroidHostTest'],
+            [kind: 'androidTest', config: 'androidDeviceTestCompileClasspath', task: 'compileAndroidDeviceTest'],
+        ]
+        Boolean hasAndroidTests = null
+        for (def spec : specs) {
+            Configuration configuration = project.configurations.findByName(spec.config as String)
+            if (configuration == null) continue
+            if (spec.kind == 'androidTest') {
+                if (hasAndroidTests == null) hasAndroidTests = hasAndroidTestSources(project)
+                if (!hasAndroidTests) {
+                    components[spec.kind] = [
+                        configuration: configuration.name,
+                        libraries: [],
+                        projectDependencies: [],
+                        kotlin: null,
+                    ]
+                    continue
+                }
+            }
+            def component = [:]
+            component.configuration = configuration.name
+            component.libraries = externalLibraries(configuration, ['android-classes-jar', 'jar'], problems)
+            component.projectDependencies = projectDependencies(configuration, project, problems)
+            component.kotlin = kotlinOptions(project, spec.task as String, problems)
+            components[spec.kind] = component
+        }
+        result.components = components
+        downloadSources(project, components, problems)
+        def names = project.tasks.names
+        result.tasks = JVM_GENERATION_TASKS.findAll { names.contains(it) }
+    }
+
+    private static void buildKmp(Project project, Map result, List problems) {
+        def kotlinExtension = project.extensions.findByName('kotlin')
+        def javaSourceSets = project.extensions.findByName('sourceSets')
+        def components = [:]
+        def targets = safe { kotlinExtension?.targets }
+        def jvmTarget = safe {
+            targets?.find { safe { it.platformType?.name } == 'jvm' } ?: targets?.findByName('jvm')
+        }
+        if (jvmTarget != null) {
+            [main: 'main', test: 'test'].each { kind, compName ->
+                def compilation = safe { jvmTarget.compilations?.findByName(compName) }
+                if (compilation == null) return
+                def component = [:]
+                def allSourceSets = safe { compilation.allKotlinSourceSets } ?: []
+                def kotlinDirs = new LinkedHashSet<File>()
+                def resourceDirs = new LinkedHashSet<File>()
+                allSourceSets.each { ss ->
+                    (safe { ss.kotlin?.srcDirs } ?: []).each { kotlinDirs.add(it as File) }
+                    (safe { ss.resources?.srcDirs } ?: []).each { resourceDirs.add(it as File) }
+                }
+                def javaSs = safe { javaSourceSets?.findByName(compName) }
+                component.javaDirs = paths(safe { javaSs?.java?.srcDirs } ?: [])
+                component.kotlinDirs = paths(kotlinDirs)
+                component.resourceDirs = paths(resourceDirs)
+                component.generatedDirs = paths(safe { javaSs?.output?.generatedSourcesDirs?.files } ?: [])
+                component.outputDirs = paths(safe { compilation.output?.classesDirs?.files } ?: [])
+
+                String configName = safe { compilation.compileDependencyConfigurationName } as String
+                Configuration configuration = configName ? project.configurations.findByName(configName) : null
+                if (configuration != null) {
+                    component.configuration = configuration.name
+                    component.libraries = externalLibraries(configuration, ['jar'], problems)
+                    component.projectDependencies = projectDependencies(configuration, project, problems)
+                }
+                String taskName = safe { compilation.compileTaskName } as String
+                component.kotlin = taskName ? kotlinOptions(project, taskName, problems) : null
+                components[kind] = component
+            }
+        } else {
+            [main: 'commonMain', test: 'commonTest'].each { kind, ssName ->
+                def ss = safe { kotlinExtension?.sourceSets?.findByName(ssName) }
+                if (ss == null) return
+                def component = [:]
+                component.javaDirs = []
+                component.kotlinDirs = paths(safe { ss.kotlin?.srcDirs } ?: [])
+                component.resourceDirs = paths(safe { ss.resources?.srcDirs } ?: [])
+                component.generatedDirs = []
+                component.outputDirs = []
+                component.libraries = []
+                component.projectDependencies = []
+                components[kind] = component
+            }
+        }
+        result.components = components
+        downloadSources(project, components, problems)
+        def names = project.tasks.names
+        result.tasks = JVM_GENERATION_TASKS.findAll { names.contains(it) }
     }
 
     private static void buildJvm(Project project, Map result, List problems) {
@@ -129,29 +282,104 @@ class KodaExtrasBuilder implements ParameterizedToolingModelBuilder<KodaExtrasPa
         }
         result.components = components
         downloadSources(project, components, problems)
+        def names = project.tasks.names
+        result.tasks = JVM_GENERATION_TASKS.findAll { names.contains(it) }
     }
 
-    /**
-     * With `-Pkoda.downloadSources=true`: downloads the `-sources.jar` of every external library into the Gradle cache
-     * (where the converter finds it), through the project's own repositories and credentials, like Android Studio's
-     * separate source download after sync. Each library is asked for once per build, whichever project uses it.
-     */
-    private static void downloadSources(Project project, Map components, List problems) {
-        if (project.findProperty('koda.downloadSources')?.toString() != 'true') return
-        Set<String> requested
-        def extra = project.rootProject.extensions.extraProperties
-        synchronized (extra) {
-            if (!extra.has('kodaSourcesRequested')) extra.set('kodaSourcesRequested', java.util.concurrent.ConcurrentHashMap.newKeySet())
-            requested = extra.get('kodaSourcesRequested') as Set<String>
+    private static boolean hasAndroidTestSources(Project project) {
+        def dirs = new LinkedHashSet<File>()
+        def androidExt = safe { project.extensions.findByName('android') }
+        def sourceSets = safe { androidExt?.sourceSets }
+        if (sourceSets != null) {
+            safe {
+                sourceSets.each { ss ->
+                    String name = safe { ss.name } as String
+                    if (name != null && (name.startsWith('androidTest') || name.startsWith('androidDeviceTest'))) {
+                        (safe { ss.java?.srcDirs } ?: []).each { dirs.add(it as File) }
+                        (safe { ss.kotlin?.srcDirs } ?: []).each { dirs.add(it as File) }
+                    }
+                }
+            }
         }
-        def libraries = components.values().collectMany { it.libraries ?: [] }
-            .findAll { it.group && it.module && it.version && requested.add(it.id as String) }
+        def kotlinSourceSets = safe { project.extensions.findByName('kotlin')?.sourceSets }
+        if (kotlinSourceSets != null) {
+            safe {
+                kotlinSourceSets.each { ss ->
+                    String name = safe { ss.name } as String
+                    if (name != null && (name.startsWith('androidTest') || name.startsWith('androidDeviceTest'))) {
+                        (safe { ss.kotlin?.srcDirs } ?: []).each { dirs.add(it as File) }
+                    }
+                }
+            }
+        }
+        if (dirs.isEmpty()) {
+            def defaultDir = new File(project.projectDir, 'src/androidTest')
+            def defaultDeviceDir = new File(project.projectDir, 'src/androidDeviceTest')
+            return hasAnyFile(defaultDir) || hasAnyFile(defaultDeviceDir)
+        }
+        return dirs.any { hasAnyFile(it) }
+    }
+
+    private static boolean hasAnyFile(File dir) {
+        if (dir == null || !dir.isDirectory()) return false
+        def stack = new ArrayDeque<File>()
+        stack.push(dir)
+        while (!stack.isEmpty()) {
+            File[] children = stack.pop().listFiles()
+            if (children == null) continue
+            for (File child : children) {
+                if (child.isFile()) return true
+                if (child.isDirectory()) stack.push(child)
+            }
+        }
+        return false
+    }
+
+    private static String gradleProperty(Project project, String name) {
+        def value = safe { project.providers.gradleProperty(name).orNull }
+        if (value != null) return value.toString()
+        def fallback = safe { project.findProperty(name) }
+        return fallback?.toString()
+    }
+
+    private static boolean isSourcesJarCached(File gradleUserHome, String group, String module, String version) {
+        if (gradleUserHome == null) return false
+        File versionDir = new File(gradleUserHome, "caches/modules-2/files-2.1/${group}/${module}/${version}")
+        if (!versionDir.isDirectory()) return false
+        File[] hashDirs = versionDir.listFiles()
+        if (hashDirs == null) return false
+        String fileName = "${module}-${version}-sources.jar"
+        for (File hashDir : hashDirs) {
+            if (hashDir.isDirectory() && new File(hashDir, fileName).isFile()) return true
+        }
+        return false
+    }
+
+    private static void downloadSources(Project project, Map components, List problems) {
+        String mode = gradleProperty(project, 'koda.librarySources')
+        if (mode == 'off' || mode == 'cached') return
+        if (gradleProperty(project, 'koda.downloadSources') != 'true') return
+        if (safe { project.gradle.startParameter.isOffline() } == true) return
+
+        Set<String> requested
+        synchronized (REQUESTED_SOURCES_BY_BUILD) {
+            requested = REQUESTED_SOURCES_BY_BUILD.get(project.gradle)
+            if (requested == null) {
+                requested = ConcurrentHashMap.newKeySet()
+                REQUESTED_SOURCES_BY_BUILD.put(project.gradle, requested)
+            }
+        }
+        File gradleUserHome = safe { project.gradle.gradleUserHomeDir } as File
+        def libraries = components.values().collectMany { it.libraries ?: [] }.findAll { lib ->
+            if (!lib.group || !lib.module || !lib.version) return false
+            if (!requested.add(lib.id as String)) return false
+            !isSourcesJarCached(gradleUserHome, lib.group as String, lib.module as String, lib.version as String)
+        }
         if (libraries.isEmpty()) return
         try {
             def query = project.dependencies.createArtifactResolutionQuery()
             libraries.each { query.forModule(it.group as String, it.module as String, it.version as String) }
             def result = query.withArtifacts(JvmLibrary, SourcesArtifact).execute()
-            // Reading the results is what fetches the files; libraries without sources resolve to nothing.
             result.resolvedComponents.each { component ->
                 component.getArtifacts(SourcesArtifact).each { if (it instanceof ResolvedArtifactResult) it.file }
             }
@@ -160,13 +388,11 @@ class KodaExtrasBuilder implements ParameterizedToolingModelBuilder<KodaExtrasPa
         }
     }
 
-    /** External (non-project) artifacts of a compile classpath, using the first artifact type that resolves. */
     private static List externalLibraries(Configuration configuration, List<String> artifactTypes, List problems) {
         def byComponent = new LinkedHashMap<String, Map>()
-        boolean complete = false
-        for (String artifactType : artifactTypes) {
-            // Later artifact types are only a fallback; skip them when the preferred one resolved everything.
-            if (complete) break
+        for (int i = 0; i < artifactTypes.size(); i++) {
+            String artifactType = artifactTypes[i]
+            boolean isLast = (i == artifactTypes.size() - 1)
             try {
                 def view = configuration.incoming.artifactView { view ->
                     view.lenient = true
@@ -191,22 +417,43 @@ class KodaExtrasBuilder implements ParameterizedToolingModelBuilder<KodaExtrasPa
                     }
                 }
                 def failures = view.artifacts.failures
-                complete = failures.isEmpty() && !byComponent.isEmpty()
-                if (artifactType == artifactTypes.last()) {
+                boolean shouldFallback = !isLast && byComponent.isEmpty() && !failures.isEmpty()
+                if (!shouldFallback) {
                     failures.each { failure -> problems << describe("resolve ${configuration.name} (${artifactType})", failure) }
+                    break
                 }
             } catch (Throwable t) {
-                problems << describe("resolve ${configuration.name} (${artifactType})", t)
+                if (isLast || !byComponent.isEmpty()) {
+                    problems << describe("resolve ${configuration.name} (${artifactType})", t)
+                    break
+                }
             }
         }
         new ArrayList(byComponent.values())
     }
 
+    private static String buildPathOf(Project project) {
+        String idPath = safe { project.gradle.identityPath?.path } as String
+        if (idPath != null && !idPath.isEmpty()) return idPath
+        if (project.gradle.parent == null) return ':'
+        def parts = []
+        for (def g = project.gradle; g.parent != null; g = g.parent) {
+            parts << g.rootProject.name
+        }
+        return ':' + parts.reverse().join(':')
+    }
+
     private static List projectDependencies(Configuration configuration, Project project, List problems) {
         try {
+            String selfBuild = buildPathOf(project)
+            String selfPath = project.path
             return configuration.incoming.resolutionResult.allComponents
                 .collect { it.id }
-                .findAll { it instanceof ProjectComponentIdentifier && it.projectPath != project.path }
+                .findAll { id ->
+                    if (!(id instanceof ProjectComponentIdentifier)) return false
+                    String depBuild = safe { id.build.buildPath } ?: ':'
+                    !(depBuild == selfBuild && id.projectPath == selfPath)
+                }
                 .collect { [path: it.projectPath, build: safe { it.build.buildPath } ?: ':'] }
                 .unique()
         } catch (Throwable t) {

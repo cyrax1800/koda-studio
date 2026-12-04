@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.analysis.services
 
 import com.intellij.openapi.project.Project
@@ -61,7 +51,7 @@ class AnnotationsResolver(
     private fun allDeclarations(): List<KtDeclaration> {
         val virtualFiles = VirtualFileEnumeration.extract(scope)
         if(virtualFiles == null) {
-            // It's fine, we are allowed to return false negatives in this service
+
             return emptyList()
         }
         val filesInScope = virtualFiles.filesIfCollection.orEmpty()
@@ -91,7 +81,7 @@ class AnnotationsResolver(
 
     override fun annotationsOnDeclaration(declaration: KtAnnotated): Set<ClassId> =
         profile("annotationsOnDeclaration") {
-            // This one is straight copied from standalone platform
+
             declaration.annotationEntries
                 .asSequence()
                 .flatMap { it.typeReference?.resolveAnnotationClassIds(declarationProvider).orEmpty() }
@@ -108,7 +98,7 @@ private fun KtTypeReference.resolveAnnotationClassIds(
     if (referencedName.isRoot) return emptySet()
 
     if (!referencedName.parent().isRoot) {
-        // we assume here that the annotation is used by its fully-qualified name
+
         return buildSet { referencedName.resolveToClassIds(this, declarationProvider) }
     }
 

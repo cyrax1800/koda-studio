@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
-import { isImportLine, lensTargets, SymbolKind, usagesTitle, type SymbolLike } from '../../src/codelens/symbolFilter.ts';
+import {
+  implementationsTitle,
+  isImportLine,
+  lensTargets,
+  stripCommentsAndAnnotations,
+  SymbolKind,
+  usagesTitle,
+  type SymbolLike,
+} from '../../src/codelens/symbolFilter.ts';
 
 const at = (line: number, character = 0) => ({ line, character });
 
@@ -9,19 +17,19 @@ function symbol(name: string, kind: number, line: number, children: SymbolLike[]
 }
 
 const source = [
-  'package demo', //                                  0
-  'interface Repository {', //                        1
-  '  fun load(): String', //                          2
-  '}', //                                             3
-  'abstract class Base {', //                         4
-  '  abstract fun render()', //                       5
-  '  fun helper() {}', //                             6
-  '  companion object {', //                          7
-  '    const val KEY = "k"', //                      8
-  '  }', //                                           9
-  '}', //                                             10
-  'val topLevel = 1', //                              11
-  'fun main() { val local = 2 }', //                  12
+  'package demo',
+  'interface Repository {',
+  '  fun load(): String',
+  '}',
+  'abstract class Base {',
+  '  abstract fun render()',
+  '  fun helper() {}',
+  '  companion object {',
+  '    const val KEY = "k"',
+  '  }',
+  '}',
+  'val topLevel = 1',
+  'fun main() { val local = 2 }',
 ];
 const lineAt = (line: number) => source[line] ?? '';
 
@@ -60,11 +68,56 @@ describe('lensTargets', () => {
   it('ignores anonymous symbols', () => {
     expect(lensTargets([symbol('<anonymous>', SymbolKind.Object, 0)], lineAt)).toEqual([]);
   });
+
+  it('ignores open/abstract/sealed inside comments and annotations', () => {
+    const lines = [
+      '/** An open and abstract helper class */',
+      '@Deprecated("use sealed variant instead")',
+      'class PlainClass {',
+      '  // open fun notActuallyOpen',
+      '  @Suppress("open", "abstract")',
+      '  fun plainMethod() {}',
+      '  /* outer /* sealed */ comment */',
+      '  @[Ann1 Ann2("open")]',
+      '  open fun realOpen() {}',
+      '}',
+      '@file:Suppress("sealed")',
+      'sealed class RealSealed',
+    ];
+    const syms: SymbolLike[] = [
+      {
+        name: 'PlainClass',
+        kind: SymbolKind.Class,
+        range: { start: at(0) },
+        selectionRange: { start: at(2, 6) },
+        children: [
+          { name: 'plainMethod', kind: SymbolKind.Method, range: { start: at(3) }, selectionRange: { start: at(5, 6) } },
+          { name: 'realOpen', kind: SymbolKind.Method, range: { start: at(6) }, selectionRange: { start: at(8, 11) } },
+        ],
+      },
+      { name: 'RealSealed', kind: SymbolKind.Class, range: { start: at(10) }, selectionRange: { start: at(11, 13) } },
+    ];
+    const result = lensTargets(syms, (l) => lines[l] ?? '');
+    expect(result.map((t) => [t.name, t.implementable])).toEqual([
+      ['PlainClass', false],
+      ['plainMethod', false],
+      ['realOpen', true],
+      ['RealSealed', true],
+    ]);
+  });
+});
+
+describe('stripCommentsAndAnnotations', () => {
+  it('strips line, block, nested comments and complex annotations', () => {
+    expect(stripCommentsAndAnnotations('// open\n/* abstract /* sealed */ */\n@get:MyAnn<Foo>(a = "open", b = """sealed""")\nclass ').trim()).toBe('class');
+    expect(stripCommentsAndAnnotations('@Deprecated("x")\nopen class ').trim()).toBe('open class');
+  });
 });
 
 describe('titles and imports', () => {
   it('formats counts', () => {
     expect([0, 1, 7].map(usagesTitle)).toEqual(['no usages', '1 usage', '7 usages']);
+    expect([0, 1, 3].map(implementationsTitle)).toEqual(['no implementations', '1 implementation', '3 implementations']);
   });
 
   it('recognizes import lines', () => {

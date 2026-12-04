@@ -1,26 +1,16 @@
-/*
- * Copyright 2024 Dmitrii Tseiler
- * Copyright 2026 Kumarapu Hemram
- *
- * Modifications by Kumarapu Hemram
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 @file:OptIn(KaImplementationDetail::class)
+
 package org.kotlinlsp.analysis.services
 
 import com.intellij.ide.highlighter.JavaClassFileType
 import com.intellij.lang.Language
 import com.intellij.lang.java.JavaLanguage
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.util.io.FileUtilRt
 import com.intellij.openapi.vfs.VirtualFile
-import com.intellij.psi.*
+import com.intellij.psi.ClassFileViewProvider
+import com.intellij.psi.PsiJavaFile
+import com.intellij.psi.PsiManager
+import com.intellij.psi.SingleRootFileViewProvider
 import com.intellij.psi.impl.compiled.ClsFileImpl
 import com.intellij.psi.impl.java.stubs.PsiJavaFileStub
 import com.intellij.psi.impl.source.PsiJavaFileImpl
@@ -37,6 +27,8 @@ import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.stubs.impl.KotlinFileStubImpl
 import org.jetbrains.kotlin.serialization.deserialization.builtins.BuiltInSerializerProtocol
 
+private const val MAX_STUB_FILE_BYTES = 20L * 1024L * 1024L
+
 class PseudoPsiFile(
     psiManager: PsiManager,
     virtualFile: VirtualFile,
@@ -51,11 +43,10 @@ class KotlinStubBuilder(project: Project) {
 
     private val psiManager = PsiManager.getInstance(project)
 
-    fun createStub(file: VirtualFile, cache: ClsKotlinBinaryClassCache): KotlinFileStubImpl? {
-        if (FileUtilRt.isTooLarge(file.length)) {
+    fun createStub(file: VirtualFile, bytes: ByteArray, cache: ClsKotlinBinaryClassCache): KotlinFileStubImpl? {
+        if (bytes.size > MAX_STUB_FILE_BYTES) {
             return null
         }
-        val bytes = file.contentsToByteArray()
         val fileType = file.fileType
         val stubBuilder = when {
             cache.isKotlinJvmCompiledFile(file, bytes) && fileType === JavaClassFileType.INSTANCE ->
@@ -71,53 +62,43 @@ class KotlinStubBuilder(project: Project) {
         val stub = stubBuilder.buildFileStub(fileContent) as? KotlinFileStubImpl
         if (stub != null) {
             stub.psi = object : KtFile(
-                PseudoPsiFile(
-                    psiManager,
-                    file,
-                    KotlinLanguage.INSTANCE
-                ), isCompiled = true) {
+                PseudoPsiFile(psiManager, file, KotlinLanguage.INSTANCE),
+                isCompiled = true
+            ) {
                 override fun getStub() = stub
                 override fun isPhysical() = false
             }
         }
         return stub
     }
-
 }
 
 class JavaStubBuilder(project: Project) {
     companion object {
-        fun instance(project: Project): JavaStubBuilder {
-            return project.getService(JavaStubBuilder::class.java)
-        }
+        fun instance(project: Project): JavaStubBuilder = project.getService(JavaStubBuilder::class.java)
     }
 
     private val psiManager = PsiManager.getInstance(project)
 
-    fun createStub(file: VirtualFile, cache: ClsKotlinBinaryClassCache): PsiFileStubImpl<*>? {
-        val bytes = file.contentsToByteArray()
+    fun createStub(file: VirtualFile, bytes: ByteArray, cache: ClsKotlinBinaryClassCache): PsiFileStubImpl<*>? {
         val fileType = file.fileType
         when {
             cache.isKotlinJvmCompiledFile(file, bytes) && fileType == JavaClassFileType.INSTANCE -> return null
-            fileType == KotlinBuiltInFileType
-                    && file.extension != BuiltInSerializerProtocol.BUILTINS_FILE_EXTENSION -> return null
+            fileType == KotlinBuiltInFileType &&
+                file.extension != BuiltInSerializerProtocol.BUILTINS_FILE_EXTENSION -> return null
             fileType != JavaClassFileType.INSTANCE -> return null
-            ClassFileViewProvider.isInnerClass(file, bytes) -> return null
+            ClassFileViewProvider.isInnerClass(file) -> return null
             file.name == "module-info.class" -> return null
         }
-        val tempStub: PsiJavaFileStub = ClsFileImpl.buildFileStub(file, bytes) ?: throw IllegalStateException("Can't build stub from ${file.path}")
-        val packageName = tempStub.packageName
-        if (packageName.startsWith("kotlin")) {
+        val tempStub: PsiJavaFileStub = ClsFileImpl.buildFileStub(file, bytes)
+            ?: throw IllegalStateException("Can't build stub from ${file.path}")
+        if (tempStub.packageName.startsWith("kotlin")) {
             return null
         }
         @Suppress("UNCHECKED_CAST")
         val stub = tempStub as PsiFileStubImpl<PsiJavaFile>
         stub.psi = object : PsiJavaFileImpl(
-            PseudoPsiFile(
-                psiManager,
-                file,
-                JavaLanguage.INSTANCE
-            )
+            PseudoPsiFile(psiManager, file, JavaLanguage.INSTANCE)
         ) {
             override fun getStub() = stub
             override fun isPhysical() = false

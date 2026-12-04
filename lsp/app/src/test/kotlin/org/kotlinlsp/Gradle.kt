@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp
 
 import com.intellij.openapi.project.Project
@@ -54,10 +44,9 @@ class Gradle {
 
     @Test
     fun `loads single module project successfully`() = scenario("single-module") { buildSystem ->
-        // Act
+
         val (modules, _) = buildSystem.resolveModulesIfNeeded(cachedMetadata = null)!!
 
-        // Assert
         assertEquals(modules.size, 2)
         assertEquals(modules[0].isSourceModule, true)
         assertEquals(
@@ -90,10 +79,9 @@ class Gradle {
 
     @Test
     fun `loads multi module project successfully`() = scenario("multi-module") { buildSystem ->
-        // Act
+
         val (modules, _) = buildSystem.resolveModulesIfNeeded(cachedMetadata = null)!!
 
-        // Assert
         assertEquals(modules.size, 4)
         assertEquals(modules[0].isSourceModule, true)
         assertEquals(
@@ -142,10 +130,9 @@ class Gradle {
 
     @Test
     fun `loads android project successfully`() = scenario("android") { buildSystem ->
-        // Act
+
         val (modules, _) = buildSystem.resolveModulesIfNeeded(cachedMetadata = null)!!
 
-        // Assert
         assertEquals(modules.size, 1)
         assertEquals(modules[0].isSourceModule, true)
         assertTrue(modules[0].dependencies.isNotEmpty())

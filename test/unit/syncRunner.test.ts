@@ -2,10 +2,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
-import { javaVersion } from '../../src/gradle/javaHome.ts';
-import { parseEvent, syncArguments } from '../../src/gradle/syncRunner.ts';
+import { expandHome, gradleProperty, javaVersion } from '../../src/gradle/javaHome.ts';
+import { parseEvent, runSync, SyncCancelled, syncArguments } from '../../src/gradle/syncRunner.ts';
+
+const tempDirs: string[] = [];
+function mkTemp(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
 
 const java = { home: '/jdk', java: '/jdk/bin/java', version: 21, explicit: false, source: 'JAVA_HOME' };
 
@@ -55,9 +68,49 @@ describe('parseEvent', () => {
   });
 });
 
-describe('javaVersion', () => {
+describe('runSync', () => {
+  const noopListener = {
+    progress: () => undefined,
+    phase: () => undefined,
+    warning: () => undefined,
+    output: () => undefined,
+  };
+
+  it('rejects immediately when signal is already aborted', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      runSync(
+        { extensionPath: '/e', projectDir: '/p', outFile: '/o', variant: undefined, generate: 'none', gradleArguments: [], java },
+        noopListener,
+        controller.signal,
+      ),
+    ).rejects.toBeInstanceOf(SyncCancelled);
+  });
+
+  it('rejects cleanly on spawn error', async () => {
+    const controller = new AbortController();
+    await expect(
+      runSync(
+        {
+          extensionPath: '/e',
+          projectDir: os.tmpdir(),
+          outFile: '/o',
+          variant: undefined,
+          generate: 'none',
+          gradleArguments: [],
+          java: { ...java, java: '/nonexistent/koda/bin/java' },
+        },
+        noopListener,
+        controller.signal,
+      ),
+    ).rejects.toThrow(/Could not start/);
+  });
+});
+
+describe('javaVersion, gradleProperty and expandHome', () => {
   const jdk = (release: string) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jdk-'));
+    const dir = mkTemp('jdk-');
     fs.writeFileSync(path.join(dir, 'release'), release);
     return dir;
   };
@@ -69,6 +122,29 @@ describe('javaVersion', () => {
   });
 
   it('returns undefined without a release file', () => {
-    expect(javaVersion(fs.mkdtempSync(path.join(os.tmpdir(), 'nojdk-')))).toBeUndefined();
+    expect(javaVersion(mkTemp('nojdk-'))).toBeUndefined();
+  });
+
+  it('parses gradle.properties with last-wins semantics', () => {
+    const dir = mkTemp('props-');
+    const file = path.join(dir, 'gradle.properties');
+    fs.writeFileSync(
+      file,
+      [
+        '# org.gradle.java.home=/commented',
+        'org.gradle.java.home=/first/jdk',
+        'other.prop=value',
+        'org.gradle.java.home = /second/jdk\\:21',
+      ].join('\n'),
+    );
+    expect(gradleProperty(file, 'org.gradle.java.home')).toBe('/second/jdk:21');
+    expect(gradleProperty(file, 'missing.prop')).toBeUndefined();
+  });
+
+  it('expands ~ only when standalone or followed by a separator', () => {
+    expect(expandHome('~')).toBe(os.homedir());
+    expect(expandHome('~/jdks/21')).toBe(`${os.homedir()}/jdks/21`);
+    expect(expandHome('~otheruser/jdks/21')).toBe('~otheruser/jdks/21');
+    expect(expandHome('/usr/lib/jvm/21')).toBe('/usr/lib/jvm/21');
   });
 });

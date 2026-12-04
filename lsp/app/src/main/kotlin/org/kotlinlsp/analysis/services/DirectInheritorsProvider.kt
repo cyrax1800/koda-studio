@@ -1,14 +1,3 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- * Modified 2026 by Koda Studio contributors.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.analysis.services
 
 import com.intellij.openapi.project.Project
@@ -33,6 +22,7 @@ import org.jetbrains.kotlin.psi.psiUtil.getImportedSimpleNameByImportAlias
 import org.jetbrains.kotlin.psi.psiUtil.getSuperNames
 import org.kotlinlsp.analysis.modules.Module
 import org.kotlinlsp.analysis.modules.asFlatSequence
+import org.kotlinlsp.common.normalizeUri
 import org.kotlinlsp.common.profile
 import org.kotlinlsp.index.Index
 import org.kotlinlsp.index.queries.filesForPackage
@@ -42,31 +32,19 @@ class DirectInheritorsProvider: KotlinDirectInheritorsProvider {
     private lateinit var modules: List<Module>
     private lateinit var project: Project
 
-    /**
-     * Per source file: its classes by the simple names of their supertypes, and its type aliases by the names they
-     * expand to, read when a query first needs the file and kept current by [fileChanged]. A class can only inherit
-     * from `X` if its file mentions `X` (or an alias of it), so a query reads only those files, found through the word
-     * index. This used to parse every source file of the project on each query, in shared maps that parallel queries
-     * corrupted (ConcurrentModificationException): 1–2% of a large project failed to index, and the first sealed
-     * `when` took seconds.
-     *
-     * Only names are kept: holding the classes themselves pinned the syntax tree of every file a query ever read (all
-     * files mentioning `ViewModel`, say), and memory grew for as long as the server ran. The few files that do mention
-     * a supertype are walked again for their classes.
-     */
     private class FileEntries(
         val supertypeNames: Set<Name>,
-        /** Names of the file's type aliases by the names they expand to. */
+
         val aliasNamesByAliasedName: Map<Name, List<Name>>,
     )
 
     private val entriesByFile = java.util.concurrent.ConcurrentHashMap<String, FileEntries>()
 
-    /** The source files that mention [name], with their entries. */
     private fun entriesMentioning(name: Name): List<Pair<KtFile, FileEntries>> =
         index.sourceFilesMentioning(name.asString()).map { file -> file to entriesFor(file) }
 
-    private fun entriesFor(file: KtFile): FileEntries = entriesByFile.computeIfAbsent(file.virtualFile.url) { entriesOf(file) }
+    private fun entriesFor(file: KtFile): FileEntries =
+        entriesByFile.computeIfAbsent(file.virtualFile.url.normalizeUri()) { entriesOf(file) }
 
     fun setup(project: Project, index: Index, modules: List<Module>) {
         this.project = project
@@ -82,8 +60,6 @@ class DirectInheritorsProvider: KotlinDirectInheritorsProvider {
         val classId = ktClass.getClassId() ?: return@profile emptyList()
         val baseModule = KotlinProjectStructureProvider.getModule(project, ktClass, useSiteModule = null)
 
-        // A sealed class's direct subclasses are in its module and package: the package's files are enough, without
-        // the word index, which a large project builds for a minute after a start while this (for a `when`) waited.
         val files = if (ktClass.isSealed()) packageFiles(ktClass.containingKtFile) else null
         getDirectKotlinInheritorsByClassId(classId, baseModule, scope, includeLocalInheritors, files)
     }
@@ -94,7 +70,7 @@ class DirectInheritorsProvider: KotlinDirectInheritorsProvider {
         baseModule: KaModule,
         scope: GlobalSearchScope,
         includeLocalInheritors: Boolean,
-        /** The only files that can hold inheritors, if known (a sealed class's package); else found by name. */
+
         files: List<KtFile>? = null,
     ): Iterable<KtClassOrObject> = profile("getDirectKotlinInheritorsByClassId") {
         val baseFirClass = classId.toFirSymbol(baseModule)?.fir as? FirClass ?: return@profile emptyList()
@@ -118,12 +94,10 @@ class DirectInheritorsProvider: KotlinDirectInheritorsProvider {
             return@profile emptyList()
         }
 
-        // Handle both regular classes/objects (with ClassId) and anonymous/local objects (no ClassId)
         val (withClassId, withoutClassId) = possibleInheritors.partition { it.getClassId() != null }
 
         val validatedWithId = withClassId.filter { isValidInheritor(it, baseFirClass, scope, includeLocalInheritors) }
 
-        // For anonymous objects and local objects lacking ClassId, rely on prior super-name matching and scope/local filters
         val validatedAnonymous = withoutClassId.filter { candidate ->
             if (!includeLocalInheritors && candidate.isLocal) return@filter false
             if (!scope.contains(candidate)) return@filter false
@@ -133,10 +107,42 @@ class DirectInheritorsProvider: KotlinDirectInheritorsProvider {
         (validatedWithId + validatedAnonymous)
     }
 
-    /** Re-reads one file's classes after it was edited or changed on disk; [ktFile] null means it was deleted. */
     fun fileChanged(url: String, ktFile: KtFile?) {
-        // Read again when next needed; a file that didn't mention a name before may now.
+        entriesByFile.remove(url.normalizeUri())
         entriesByFile.remove(url)
+    }
+
+    fun getTransitiveKotlinInheritorsByClassId(
+        classId: ClassId,
+        baseModule: KaModule,
+        scope: GlobalSearchScope,
+        includeLocalInheritors: Boolean,
+        checkCanceled: () -> Unit = {},
+    ): List<KtClassOrObject> {
+        val result = mutableListOf<KtClassOrObject>()
+        val seenLocations = HashSet<String>()
+        val visitedClassIds = HashSet<ClassId>()
+        val queue = ArrayDeque<Pair<ClassId, KaModule>>()
+        visitedClassIds.add(classId)
+        queue.add(classId to baseModule)
+
+        while (queue.isNotEmpty()) {
+            checkCanceled()
+            val (currentId, currentModule) = queue.removeFirst()
+            val direct = getDirectKotlinInheritorsByClassId(currentId, currentModule, scope, includeLocalInheritors)
+            for (inheritor in direct) {
+                val locKey = "${inheritor.containingFile.virtualFile.url}:${inheritor.textRange.startOffset}"
+                if (seenLocations.add(locKey)) {
+                    result += inheritor
+                    val subClassId = inheritor.getClassId()
+                    if (subClassId != null && visitedClassIds.add(subClassId)) {
+                        val subModule = KotlinProjectStructureProvider.getModule(project, inheritor, useSiteModule = null)
+                        queue.add(subClassId to subModule)
+                    }
+                }
+            }
+        }
+        return result
     }
 
     private fun entriesOf(ktFile: KtFile): FileEntries {
@@ -159,7 +165,6 @@ class DirectInheritorsProvider: KotlinDirectInheritorsProvider {
         return FileEntries(supertypes, aliases)
     }
 
-    /** The classes of [ktFile] that name one of [supertypeNames] as a supertype. */
     private fun classesExtending(ktFile: KtFile, supertypeNames: Set<Name>): List<KtClassOrObject> {
         val classes = mutableListOf<KtClassOrObject>()
         ktFile.accept(object : KtTreeVisitorVoid() {
@@ -180,7 +185,6 @@ class DirectInheritorsProvider: KotlinDirectInheritorsProvider {
         }
     }
 
-    /** The source files of [file]'s package (from the index), [file] included. */
     private fun packageFiles(file: KtFile): List<KtFile> {
         val urls = index.filesForPackage(file.packageFqName)
         val manager = com.intellij.openapi.vfs.VirtualFileManager.getInstance()

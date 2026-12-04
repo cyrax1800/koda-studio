@@ -1,13 +1,3 @@
-// Converts the sync model (model.json) into the module graph our Kotlin language server reads (modules.json).
-//
-// The format is the server's `SerializedModule` list (lsp/app/src/main/kotlin/org/kotlinlsp/analysis/modules/
-// Serialization.kt): source modules with their source folders, library modules with their jars, and one JDK module.
-// Per Gradle project there is one source module per Android component (`<holder>.<variant>`, `…UnitTest`,
-// `…AndroidTest`) or JVM source set (`<holder>.main`, `<holder>.test`). Every module also gets:
-//   * the R jars of itself and of every project it depends on (nonTransitiveRClass),
-//   * AAR jars that contain the AAR's R classes (android-classes-jar),
-//   * all generated source folders AGP reports (BuildConfig, binding, KSP, AIDL, proto, ...),
-//   * real module dependencies instead of jars of sibling projects that were never built.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,33 +13,32 @@ import type {
   SourceProviderModel,
 } from '../gradle/modelTypes.ts';
 
-/** One entry of modules.json; mirrors `SerializedModule` in the server. */
 export interface SerializedModule {
   id: string;
   dependencies: string[];
-  /** Source folders of a source module, jars of a library, or the JDK home. */
+
   contentRoots: string[];
-  /** `-sources.jar` files of a library. */
+
   sourceRoots?: string[] | null;
-  /** JVM target, e.g. "17" or "1.8". */
+
   javaVersion: string;
   isSource: boolean;
-  /** Kotlin language version of a source module, e.g. "2.2". */
+
   kotlinVersion?: string;
-  /** Kotlin compiler arguments of a source module other than the language version: API version, -X flags, opt-ins. */
+
   compilerArguments?: string[];
-  /** Dependencies whose `internal` declarations this module may use, as the compiler's friend paths: test → main. */
+
   friends?: string[];
   isJdk?: boolean;
 }
 
 export interface ConvertOptions {
-  /** `download` (the sync fetched them) or `cached`: attach `-sources.jar` files that are in the Gradle cache. */
+
   librarySources: 'download' | 'cached' | 'off';
-  /** Attach `<sdk>/sources/android-<api>`. */
+
   androidSdkSources?: boolean;
   gradleUserHome?: string;
-  /** File-system hooks, replaced in tests. */
+
   fs?: {
     exists(p: string): boolean;
     readdir(p: string): string[];
@@ -60,11 +49,7 @@ export interface ConvertOptions {
 export interface ConvertResult {
   modules: SerializedModule[];
   warnings: string[];
-  /**
-   * External libraries with a jar that no longer exists, left out of [modules]. Gradle deletes transformed AAR jars
-   * of an older Gradle version, so after a Gradle upgrade every AAR library (appcompat, lifecycle, Hilt) is gone
-   * until the next sync.
-   */
+
   missingLibraries: number;
 }
 
@@ -109,8 +94,10 @@ class Converter {
   private readonly warnings: string[] = [];
   private readonly missingLibraries = new Set<string>();
   private readonly jdk: SerializedModule;
+  private readonly existsCache = new Map<string, boolean>();
+  private readonly classJarsCache = new WeakMap<AndroidComponent, string[]>();
   private readonly sourcesJarCache = new Map<string, string | undefined>();
-  /** The android.jar library, which AAR libraries need to resolve their Android supertypes. */
+
   private androidSdk: string | undefined;
 
   private readonly model: ProjectModel;
@@ -141,8 +128,6 @@ class Converter {
     }
     return { modules: [this.jdk, ...libraries, ...this.sources], warnings: this.warnings, missingLibraries: this.missingLibraries.size };
   }
-
-  // ---- Android ----
 
   private addAndroid(project: GradleProjectModel, holder: string): void {
     const android = project.android!;
@@ -183,19 +168,27 @@ class Converter {
     return `${holder}.${variant}${COMPONENT_SUFFIX[kind]}`;
   }
 
-  /** Java and Kotlin folders of every source provider (main, flavors, build type, variant). */
   private providerSourceDirs(providers: SourceProviderModel[]): string[] {
     return this.existing(providers.flatMap((p) => [...p.java, ...p.kotlin]));
   }
 
-  /**
-   * Jars AGP compiles the component against that come from the module itself: the R class jar and the BuildConfig
-   * jar. classesFolders also lists the module's own javac/kotlinc output, which must stay out: those are stale
-   * binary copies of the sources being edited.
-   */
+  private exists(p: string): boolean {
+    let value = this.existsCache.get(p);
+    if (value === undefined) {
+      value = this.fs.exists(p);
+      this.existsCache.set(p, value);
+    }
+    return value;
+  }
+
   private classJars(component: AndroidComponent): string[] {
-    const jars = [...component.classesFolders, ...Object.values(component.generatedClassPaths)];
-    return unique(jars.filter((f) => f.endsWith('.jar') && this.fs.exists(f)));
+    let cached = this.classJarsCache.get(component);
+    if (!cached) {
+      const jars = [...component.classesFolders, ...Object.values(component.generatedClassPaths)];
+      cached = unique(jars.filter((f) => f.endsWith('.jar') && this.exists(f)));
+      this.classJarsCache.set(component, cached);
+    }
+    return cached;
   }
 
   private generatedJarName(projectPath: string, moduleId: string, jar: string): string {
@@ -204,7 +197,7 @@ class Converter {
   }
 
   private androidSdkLibrary(bootClasspath: string[]): string | undefined {
-    const jars = bootClasspath.filter((f) => this.fs.exists(f));
+    const jars = bootClasspath.filter((f) => this.exists(f));
     const androidJar = jars.find((f) => path.basename(f) === 'android.jar');
     if (!androidJar) {
       this.warnings.push('android.jar not found on the boot classpath');
@@ -214,14 +207,12 @@ class Converter {
     let sources: string[] | null = null;
     if (this.options.androidSdkSources) {
       const dir = path.join(path.dirname(path.dirname(path.dirname(androidJar))), 'sources', platform);
-      if (this.fs.exists(dir)) sources = [dir];
+      if (this.exists(dir)) sources = [dir];
     }
     const id = this.putLibrary(`Gradle: android:android-sdk:${platform}`, jars, sources);
     this.androidSdk ??= id;
     return id;
   }
-
-  // ---- JVM ----
 
   private addJvm(project: GradleProjectModel, holder: string): void {
     const components = project.extras?.components ?? {};
@@ -241,9 +232,6 @@ class Converter {
     }
   }
 
-  // ---- dependencies ----
-
-  /** Module dependencies on sibling projects, plus their R jars so `other.module.R` resolves (nonTransitiveRClass). */
   private addProjectDependencies(dependencies: string[], component: ExtrasComponent | undefined): void {
     for (const dependency of component?.projectDependencies ?? []) {
       if (dependency.build !== ':') continue;
@@ -268,7 +256,7 @@ class Converter {
 
   private addExternalLibraries(dependencies: string[], libraries: ExternalLibrary[]): void {
     for (const library of libraries) {
-      const files = library.files.filter((f) => this.fs.exists(f));
+      const files = library.files.filter((f) => this.exists(f));
       if (files.length < library.files.length) this.missingLibraries.add(library.id);
       if (files.length === 0) continue;
       const sources = this.sourcesJar(library);
@@ -280,10 +268,8 @@ class Converter {
     return this.putLibrary(id, files, null);
   }
 
-  /** Registers a library and returns its id; a different library under a taken id gets a distinguishing suffix. */
   private putLibrary(id: string, jars: string[], sources: string[] | null): string {
     const library: SerializedModule = { id, dependencies: [], contentRoots: jars, sourceRoots: sources, javaVersion: DEFAULT_JVM_TARGET, isSource: false, isJdk: false };
-    const sameJars = (other: SerializedModule) => JSON.stringify(other.contentRoots) === JSON.stringify(jars);
     for (let i = 1; ; i++) {
       const candidate = i === 1 ? id : `${id} (${i})`;
       const existing = this.libraries.get(candidate);
@@ -291,7 +277,15 @@ class Converter {
         this.libraries.set(candidate, { ...library, id: candidate });
         return candidate;
       }
-      if (sameJars(existing)) return candidate;
+      if (sameStrings(existing.contentRoots, jars)) {
+        if (sources && sources.length > 0) {
+          const merged = existing.sourceRoots ? unique([...existing.sourceRoots, ...sources]) : [...sources];
+          if (!existing.sourceRoots || merged.length !== existing.sourceRoots.length) {
+            this.libraries.set(candidate, { ...existing, sourceRoots: merged });
+          }
+        }
+        return candidate;
+      }
     }
   }
 
@@ -304,7 +298,7 @@ class Converter {
     let found: string | undefined;
     for (const hash of this.fs.readdir(dir)) {
       const candidate = path.join(dir, hash, fileName);
-      if (this.fs.exists(candidate)) {
+      if (this.exists(candidate)) {
         found = candidate;
         break;
       }
@@ -312,8 +306,6 @@ class Converter {
     this.sourcesJarCache.set(key, found);
     return found;
   }
-
-  // ---- modules ----
 
   private sourceModule(
     id: string,
@@ -334,7 +326,7 @@ class Converter {
         ...(kotlin?.apiVersion ? ['-api-version', kotlin.apiVersion] : []),
         ...(kotlin?.freeCompilerArgs ?? []),
         ...(kotlin?.optIn ?? []).map((o) => `-opt-in=${o}`),
-        // Compiler plugins as Gradle passes them; the server swaps the jars for its own builds of the same plugins.
+
         ...(kotlin?.pluginClasspath ?? []).map((jar) => `-Xplugin=${jar}`),
         ...(kotlin?.pluginOptions ?? []).flatMap((option) => ['-P', option]),
       ],
@@ -351,12 +343,20 @@ class Converter {
   }
 
   private existing(dirs: string[]): string[] {
-    return unique(dirs).filter((d) => this.fs.exists(d));
+    return unique(dirs).filter((d) => this.exists(d));
   }
 
   private holderName(projectPath: string): string {
     return projectPath === ':' ? this.model.rootProjectName : `${this.model.rootProjectName}${projectPath.replace(/:/g, '.')}`;
   }
+}
+
+function sameStrings(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function unique<T>(values: T[]): T[] {

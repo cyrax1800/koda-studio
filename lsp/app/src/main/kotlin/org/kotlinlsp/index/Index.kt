@@ -1,37 +1,31 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- * Modified 2026 by Koda Studio contributors.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.index
 
-import org.kotlinlsp.common.ServerStatus
-import com.intellij.psi.PsiJavaFile
-import com.intellij.openapi.vfs.VirtualFileManager
 import com.github.benmanes.caffeine.cache.Caffeine
+import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.VirtualFileManager
+import com.intellij.psi.PsiJavaFile
 import com.intellij.psi.PsiManager
 import org.jetbrains.kotlin.psi.KtFile
-import org.kotlinlsp.analysis.modules.SourceModule
 import org.kotlinlsp.analysis.modules.Module
+import org.kotlinlsp.analysis.modules.SourceModule
 import org.kotlinlsp.analysis.modules.asFlatSequence
+import org.kotlinlsp.common.ServerStatus
+import org.kotlinlsp.common.getCachePath
+import org.kotlinlsp.common.normalizeUri
 import org.kotlinlsp.common.read
+import org.kotlinlsp.common.readHeldWhileWriteWaits
+import org.kotlinlsp.common.uriToPath
+import org.kotlinlsp.common.warn
 import org.kotlinlsp.index.db.Database
 import org.kotlinlsp.index.worker.WorkerThread
 import org.kotlinlsp.index.worker.WorkerThreadNotifier
+import java.nio.file.Paths
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import com.intellij.openapi.progress.ProcessCanceledException
-import com.intellij.openapi.progress.ProgressManager
-import org.kotlinlsp.common.readHeldWhileWriteWaits
 
 interface IndexNotifier {
     fun onBackgroundIndexFinished()
@@ -58,33 +52,29 @@ class Index(
     private val scanFilesThread = Thread(scanFilesThreadRunner, "KotlinLSP-ScanFiles")
     private val openedFiles: MutableMap<String, KtFile> = ConcurrentHashMap()
 
-    // This cache prevents parsing KtFiles over and over
     private val ktFileCache = Caffeine.newBuilder()
         .maximumSize(100)
         .build<String, KtFile>()
 
     fun syncIndexInBackground() {
-        // We have 2 threads here
-        // Scan files -> It scans files to index, loads them as a KtFile and submits them to a work queue
-        // Worker     -> Takes each KtFile, fetches its symbols and writes them to the index database
-        // The scan files thread will stop when the background indexing is done, while the worker is kept alive
-        // for the duration of the server. It will keep receiving work whenever a KtFile is edited by the user so the
-        // index is always up to date
         ServerStatus.setPhase(ServerStatus.Phase.INDEXING)
         workerThread.start()
         scanFilesThread.start()
     }
 
-    /** Drops a deleted file's declarations, and the parsed copy kept for files that aren't open. */
     fun removeFile(url: String) {
+        val normalized = url.normalizeUri()
+        ktFileCache.invalidate(normalized)
         ktFileCache.invalidate(url)
         db.removeFile(url)
+        if (normalized != url) db.removeFile(normalized)
     }
 
-    /** Forgets the parsed copy of a file that changed on disk. */
-    fun forgetCachedFile(url: String) = ktFileCache.invalidate(url)
+    fun forgetCachedFile(url: String) {
+        ktFileCache.invalidate(url.normalizeUri())
+        ktFileCache.invalidate(url)
+    }
 
-    /** Indexes [ktFile] on this thread, for changes that must be visible before the next analysis. */
     fun indexNow(ktFile: KtFile) = org.kotlinlsp.index.worker.indexKtFile(project, ktFile, db)
 
     fun queueOnFileChanged(ktFile: KtFile) {
@@ -93,9 +83,12 @@ class Index(
 
     fun close() {
         scanFilesThreadRunner.signalToStop()
-        workerThreadRunner.submitCommand(Command.Stop)
-        scanFilesThread.join()
-        workerThread.join()
+        workerThreadRunner.signalStop()
+        sourceFileScanningFinishedSignal.countDown()
+        scanFilesThread.interrupt()
+        workerThread.interrupt()
+        runCatching { scanFilesThread.join(5_000) }
+        runCatching { workerThread.join(5_000) }
 
         wordIndex.save()
         db.close()
@@ -106,12 +99,6 @@ class Index(
         return block(db)
     }
 
-    /**
-     * Waits for the first scan of source files. Diagnostics waited here holding the read lock; a changed file queued
-     * the write lock, the scan's next read queued behind that, and the three waited for each other for good: the
-     * server stopped reading messages, `shutdown` too, and outlived its window. Such a read now backs out as cancelled
-     * (diagnostics and background requests run again after the write), as does any read an edit cancels.
-     */
     private fun awaitSourceScan() {
         while (!sourceFileScanningFinishedSignal.await(50, TimeUnit.MILLISECONDS)) {
             ProgressManager.checkCanceled()
@@ -120,89 +107,75 @@ class Index(
     }
 
     fun openKtFile(path: String, ktFile: KtFile) {
-        openedFiles[path] = ktFile
+        openedFiles[path.normalizeUri()] = ktFile
     }
 
     fun closeKtFile(path: String) {
-        openedFiles.remove(path)
+        openedFiles.remove(path.normalizeUri())
     }
 
-    fun getOpenedKtFile(path: String): KtFile? = openedFiles[path]
+    fun getOpenedKtFile(path: String): KtFile? = openedFiles[path.normalizeUri()]
 
     val openedKtFiles: Sequence<Map.Entry<String, KtFile>>
         get() = openedFiles.asSequence()
 
     fun getKtFile(virtualFile: VirtualFile): KtFile? {
-        // First check opened files
-        val openedFile = openedFiles.get(virtualFile.url)
-        if(openedFile != null) return openedFile
+        val key = virtualFile.url.normalizeUri()
+        openedFiles[key]?.let { return it }
+        ktFileCache.getIfPresent(key)?.let { return it }
 
-        // Then check the cache
-        val cachedKtFile = ktFileCache.getIfPresent(virtualFile.url)
-        if(cachedKtFile != null) return cachedKtFile
-
-        // If not, load from disk and store in cache
         val ktFile = project.read { PsiManager.getInstance(project).findFile(virtualFile) as? KtFile } ?: return null
-        ktFileCache.put(virtualFile.url, ktFile)
+        ktFileCache.put(key, ktFile)
         return ktFile
     }
 
-    /**
-     * Kotlin source files of all source modules whose text contains [word] as a whole identifier. Open files are checked
-     * with their current (possibly unsaved) text. This is the cheap first pass of find-references: only these files
-     * are then resolved.
-     */
     fun sourceFilesMentioning(word: String): List<KtFile> {
         if (word.isEmpty()) return emptyList()
         val pattern = wordPattern(word)
-        // Open files by their current, possibly unsaved, text; the others through the word index.
         val opened = openedFiles.filter { (_, file) -> pattern.containsMatchIn(file.text) }.values
         val onDisk = wordIndex.filesMentioning(word)
-            .filter { it.endsWith(".kt") && "file://$it" !in openedFiles }
-            .mapNotNull { path -> VirtualFileManager.getInstance().findFileByUrl("file://$path")?.let(::getKtFile) }
+            .filter { it.endsWith(".kt") && Paths.get(it).toUri().toString().normalizeUri() !in openedFiles }
+            .mapNotNull { path ->
+                val url = Paths.get(path).toUri().toString().normalizeUri()
+                project.read { VirtualFileManager.getInstance().findFileByUrl(url) }?.let(::getKtFile)
+            }
         return opened + onDisk
     }
 
-    /** Java files of the source modules (including generated Hilt/Dagger/Room code) that contain [word] as a word. */
     fun javaFilesMentioning(word: String): List<PsiJavaFile> {
         if (word.isEmpty()) return emptyList()
         return wordIndex.filesMentioning(word)
             .filter { it.endsWith(".java") }
             .mapNotNull { path ->
-                val virtualFile = VirtualFileManager.getInstance().findFileByUrl("file://$path") ?: return@mapNotNull null
-                PsiManager.getInstance(project).findFile(virtualFile) as? PsiJavaFile
+                val url = Paths.get(path).toUri().toString().normalizeUri()
+                project.read {
+                    val virtualFile = VirtualFileManager.getInstance().findFileByUrl(url) ?: return@read null
+                    PsiManager.getInstance(project).findFile(virtualFile) as? PsiJavaFile
+                }
             }
     }
 
-    /** Which source files contain an identifier; see [WordIndex]. */
     private val wordIndex = WordIndex(
         roots = { modules.asFlatSequence().filterIsInstance<SourceModule>().flatMap { it.contentRoots.asSequence() }.toList() },
-        saveFile = org.kotlinlsp.common.getCachePath(rootFolder).resolve("word-index.bin"),
+        saveFile = getCachePath(rootFolder).resolve("word-index.bin"),
     )
 
-    /**
-     * Reads the source files for find references in the background, so the first search doesn't wait for it. Analysis
-     * uses it too (sealed classes' inheritors), so it starts right away.
-     */
     fun warmUpWordIndex() {
         Thread({
-            runCatching { wordIndex.warmUp() }.onFailure { org.kotlinlsp.common.warn("Word index failed: $it") }
+            runCatching { wordIndex.warmUp() }.onFailure { warn("Word index failed: $it") }
         }, "KotlinLSP-word-index").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start()
     }
 
-    /** Keeps the word index current for a file created, changed or deleted on disk. */
-    fun sourceFileChangedOnDisk(url: String) = wordIndex.update(url.removePrefix("file://"))
+    fun sourceFileChangedOnDisk(url: String) = wordIndex.update(url.uriToPath())
 
     private fun wordPattern(word: String) = Regex("(?<![\\p{L}\\p{N}_])${Regex.escape(word)}(?![\\p{L}\\p{N}_])")
 
     fun addVirtualFileToModuleScope(virtualFile: VirtualFile) {
+        val filePath = Paths.get(virtualFile.path).toAbsolutePath().normalize()
         modules.asFlatSequence()
             .filterIsInstance<SourceModule>()
             .firstOrNull { module ->
-                // Rough check: if any of the module's content roots is a prefix of the file path
-                // we treat it as belonging to that module
-                val path = virtualFile.url
-                module.contentRoots.any { path.startsWith("file://${it.toFile().absolutePath}") }
+                module.contentRoots.any { root -> filePath.startsWith(root.toAbsolutePath().normalize()) }
             }
             ?.addFileToContentScope(virtualFile)
     }

@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.index.db
 
 import com.intellij.openapi.project.Project
@@ -29,23 +19,19 @@ data class File(
     companion object {
         fun fromKtFile(ktFile: KtFile, project: Project, indexed: Boolean): File = project.read {
             val packageFqName = ktFile.packageFqName.asString()
-            val file = File(
+            File(
                 packageFqName = packageFqName,
                 path = ktFile.virtualFile.url,
                 lastModified = Instant.ofEpochMilli(ktFile.virtualFile.timeStamp),
                 modificationStamp = ktFile.modificationStamp,
                 indexed = indexed,
             )
-            file
         }
 
-        // Check if the file record has been modified since last time
-        // I think the case of overflowing modificationStamp is not worth to be considered as it is 64bit int
-        // (a trillion modifications on the same file in the same coding session)
         fun shouldBeSkipped(existingFile: File?, newFile: File) = existingFile != null &&
-                !existingFile.lastModified.isBefore(newFile.lastModified) &&
-                existingFile.modificationStamp >= newFile.modificationStamp &&
-                (newFile.modificationStamp != 0L || existingFile.modificationStamp == 0L)
+            !existingFile.lastModified.isBefore(newFile.lastModified) &&
+            existingFile.modificationStamp >= newFile.modificationStamp &&
+            (newFile.modificationStamp != 0L || existingFile.modificationStamp == 0L)
     }
 }
 
@@ -81,9 +67,13 @@ fun Database.file(path: String): File? {
 
 fun Database.setFile(file: File) {
     val dto = file.toDto()
-    val previousPackageFqName = filesDb.get<FileDto>(file.path)?.packageFqName
+    val previousPackageFqName = if (file.path.startsWith("file://")) {
+        filesDb.get<FileDto>(file.path)?.packageFqName
+    } else null
 
     filesDb.put(file.path, dto)
 
-    updatePackageFiles(file.path, previousPackageFqName, file.packageFqName)
+    if (file.path.startsWith("file://")) {
+        updatePackageFiles(file.path, previousPackageFqName, file.packageFqName)
+    }
 }

@@ -1,5 +1,3 @@
-// A small synthetic project: an app with flavors, an Android library (R + view binding + KSP output) and a
-// plain Kotlin/JVM library. Paths are fake; tests decide which of them "exist".
 import type { AndroidComponent, ExtrasComponent, GradleProjectModel, ProjectModel } from '../../src/gradle/modelTypes.ts';
 
 export const ROOT = '/work/demo';
@@ -238,7 +236,6 @@ export function demoModel(): ProjectModel {
   };
 }
 
-/** Every path mentioned in the model exists, except the ones in `missing`. */
 export function fakeFs(model: ProjectModel, missing: string[] = []) {
   const files = new Map<string, string>([[`${JDK}/release`, 'JAVA_VERSION="25.0.3"\n']]);
   const existing = new Set<string>();

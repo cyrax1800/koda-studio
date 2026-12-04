@@ -1,4 +1,3 @@
-// Dev helper: node tools/convert-model.ts <model.json> <out/modules.json>
 import fs from 'node:fs';
 import path from 'node:path';
 

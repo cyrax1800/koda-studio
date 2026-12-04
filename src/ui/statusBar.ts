@@ -5,11 +5,12 @@ import type { SyncService, SyncState } from '../sync/syncService.ts';
 
 export class StatusBar implements vscode.Disposable {
   private readonly item = vscode.window.createStatusBarItem('kodaStudio.status', vscode.StatusBarAlignment.Left, 10);
+  private readonly subscription: vscode.Disposable;
 
   constructor(service: SyncService) {
     this.item.name = 'Koda Studio';
     this.item.command = 'kodaStudio.statusMenu';
-    service.onDidChangeState((state) => this.render(state));
+    this.subscription = service.onDidChangeState((state) => this.render(state));
     this.render(service.state, service);
     this.item.show();
   }
@@ -45,15 +46,11 @@ export class StatusBar implements vscode.Disposable {
   }
 
   dispose(): void {
+    this.subscription.dispose();
     this.item.dispose();
   }
 }
 
-/**
- * The Kotlin server's state next to the sync item: starting, loading the project, indexing (files done of those found
- * so far), analysing a file, or ready. Until indexing finishes, classes that aren't imported yet may be missing from
- * completion. Click for the server's log.
- */
 export class ServerStatusBar implements vscode.Disposable {
   private readonly item = vscode.window.createStatusBarItem('kodaStudio.server', vscode.StatusBarAlignment.Left, 9);
   private readonly subscriptions: vscode.Disposable[] = [];
@@ -97,7 +94,7 @@ export function describe(
 ): { text: string; tooltip: string } | undefined {
   const status = describeServer(state, progress);
   if (!status || !waitingFor || state !== 'running') return status;
-  // What you're waiting for, and why it may take long: the project is still loading or being indexed.
+
   const busy = progress && (progress.state !== 'ready' || progress.preparing) ? ` (${status.text.replace(/^\$\([^)]*\) Kotlin: /, '')})` : '';
   return { text: `$(loading~spin) Kotlin: ${waitingFor}${busy}`, tooltip: `${status.tooltip}` };
 }
@@ -142,7 +139,6 @@ function describeServer(state: ServerState, progress: ServerProgress | undefined
   return { text: '$(check) Kotlin', tooltip: 'The Kotlin server is ready. Click for its log.' };
 }
 
-/** `myapp.features.feature_home.prodDebug` → `feature_home`; `app.main` → `app`. */
 export function moduleName(id: string): string {
   const parts = id.split('.');
   return parts.length >= 3 ? parts[parts.length - 2]! : parts[0]!;

@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Koda Studio contributors
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp
 
 import com.intellij.mock.MockProject
@@ -28,12 +18,10 @@ import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 
-/** Kotlin classes from a plain library jar (no sources jar) must resolve. */
 class LibraryResolution {
     private val coroutinesJar: File? = File(System.getProperty("user.home"), ".gradle/caches/modules-2/files-2.1/org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm")
         .walkTopDown().firstOrNull { it.name.matches(Regex("kotlinx-coroutines-core-jvm-[0-9.]+\\.jar")) }
 
-    /** Debug aid: `-Dlibres.modules=<modules.json> -Dlibres.file=<file.kt>` runs the same checks on a real project. */
     @Test
     fun `resolves library classes in a real project`() {
         val modulesFile = System.getProperty("libres.modules") ?: return
@@ -46,7 +34,7 @@ class LibraryResolution {
 
     @Test
     fun `resolves classes from a library jar`() {
-        val jar = coroutinesJar ?: return // nothing to test without the jars in the Gradle cache
+        val jar = coroutinesJar ?: return
         val stdlib = stdlibJar ?: return
         val root = Files.createTempDirectory("libres").toFile()
         val source = File(root, "src/Main.kt").apply {
@@ -92,7 +80,7 @@ class LibraryResolution {
             println("DEBUG java facade: " + JavaPsiFacade.getInstance(project).findClass("kotlinx.coroutines.CoroutineDispatcher", scope))
 
             server.didOpen(DidOpenTextDocumentParams(TextDocumentItem("file://${source.absolutePath}", "kotlin", 1, source.readText())))
-            val errors = diagnostics.flatMap { it.diagnostics }.filter { it.severity == DiagnosticSeverity.Error }.map { it.message }
+            val errors = diagnostics.flatMap { it.diagnostics }.filter { it.severity == DiagnosticSeverity.Error }.map { it.message.left }
             println("DEBUG errors: $errors")
             assertEquals(emptyList<String>(), errors)
         } finally {

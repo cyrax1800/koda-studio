@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Koda Studio contributors
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp
 
 import com.intellij.mock.MockProject
@@ -32,18 +22,13 @@ import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 
-/**
- * An edit in a module must invalidate every module that depends on it, and only those. The dependents map once kept one
- * dependent per module, and only for the root modules; and the lifetime token once died on any edit, so the untouched
- * modules' cached sessions failed with "An analysis session acquired via `getAnalysisSession` must be valid".
- */
 class ModuleDependents {
     private val stdlibJar: File? = File(System.getProperty("user.home"), ".gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib")
         .walkTopDown().firstOrNull { it.name.matches(Regex("kotlin-stdlib-2\\.[0-9.]+\\.jar")) }
 
     @Test
     fun `an edit in a shared module reaches all its dependents`() {
-        val stdlib = stdlibJar ?: return // nothing to test without the jar in the Gradle cache
+        val stdlib = stdlibJar ?: return
         val root = Files.createTempDirectory("dependents").toFile()
         fun source(module: String, name: String, text: String) = File(root, "$module/$name").apply {
             parentFile.mkdirs()
@@ -98,31 +83,29 @@ class ModuleDependents {
             assertEquals(ids(setOf(kaModule(app))), ids(dependents.getDirectDependents(kaModule(data))))
 
             fun errors(file: File) = diagnostics.lastOrNull { it.uri.endsWith(file.name) }?.diagnostics
-                ?.filter { it.severity == DiagnosticSeverity.Error }?.map { it.message }
+                ?.filter { it.severity == DiagnosticSeverity.Error }?.map { it.message.left }
             for (file in listOf(model, data, feature, util)) diagnostics.reportAfter(file.name) {
                 server.didOpen(DidOpenTextDocumentParams(TextDocumentItem("file://${file.absolutePath}", "kotlin", 1, file.readText())))
             }
             assertEquals(emptyList<String>(), errors(feature))
 
-            // Sessions, not just their tokens, are kept: a token tracks its session weakly and reads as invalid once it is collected.
             fun session(file: File) = project.read {
                 analyze(PsiManager.getInstance(project).findFile(VirtualFileManager.getInstance().findFileByNioPath(file.toPath())!!) as KtFile) { this }
             }
             val utilSession = session(util)
             val featureSession = session(feature)
-            // Rename Model.a to Model.b: both dependents must now see the change.
+
             server.didChange(DidChangeTextDocumentParams(
                 VersionedTextDocumentIdentifier("file://${model.absolutePath}", 2),
                 listOf(TextDocumentContentChangeEvent(Range(Position(1, 8), Position(1, 9)), "b")),
             ))
-            // Diagnostics follow an edit after a short debounce.
+
             val deadline = System.currentTimeMillis() + 20_000
             while (errors(feature).isNullOrEmpty() && System.currentTimeMillis() < deadline) Thread.sleep(100)
             Thread.sleep(500)
             assertEquals(listOf("Unresolved reference 'a' on receiver of type 'Model'."), errors(data))
             assertEquals(listOf("Unresolved reference 'a' on receiver of type 'Model'."), errors(feature))
 
-            // A module the edit doesn't affect keeps its cached session, which must still be usable; a dependent's must not.
             assertEquals(true, utilSession.token.isValid(), "session of the untouched module")
             assertEquals(false, featureSession.token.isValid(), "session of a dependent module")
             val hover = server.hover(HoverParams(TextDocumentIdentifier("file://${util.absolutePath}"), Position(0, 4))).join()

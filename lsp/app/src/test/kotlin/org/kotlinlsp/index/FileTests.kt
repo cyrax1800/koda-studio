@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.index
 
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -22,19 +12,19 @@ class FileTests {
     companion object {
         @JvmStatic
         fun provideData(): Stream<Arguments> = Stream.of(
-            // Unmodified file
+
             Arguments.of(
                 buildFile(modificationStamp = 0, lastModified = Instant.ofEpochMilli(100)),
                 buildFile(modificationStamp = 0, lastModified = Instant.ofEpochMilli(100)),
                 true
             ),
-            // File modified on disk
+
             Arguments.of(
                 buildFile(modificationStamp = 0, lastModified = Instant.ofEpochMilli(50)),
                 buildFile(modificationStamp = 0, lastModified = Instant.ofEpochMilli(100)),
                 false
             ),
-            // File modified in memory
+
             Arguments.of(
                 buildFile(modificationStamp = 0, lastModified = Instant.ofEpochMilli(50)),
                 buildFile(modificationStamp = 1, lastModified = Instant.ofEpochMilli(100)),
@@ -45,19 +35,19 @@ class FileTests {
                 buildFile(modificationStamp = 2, lastModified = Instant.ofEpochMilli(100)),
                 false
             ),
-            // Reloading file from disk (after being edited in memory but not saved)
+
             Arguments.of(
                 buildFile(modificationStamp = 10, lastModified = Instant.ofEpochMilli(100)),
                 buildFile(modificationStamp = 0, lastModified = Instant.ofEpochMilli(100)),
                 false
             ),
-            // Old in memory file trying to be indexed
+
             Arguments.of(
                 buildFile(modificationStamp = 10, lastModified = Instant.ofEpochMilli(50)),
                 buildFile(modificationStamp = 9, lastModified = Instant.ofEpochMilli(50)),
                 true
             ),
-            // New file should always be indexed
+
             Arguments.of(
                 null,
                 buildFile(modificationStamp = 9, lastModified = Instant.ofEpochMilli(50)),

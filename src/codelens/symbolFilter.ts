@@ -1,6 +1,3 @@
-// Chooses which document symbols get a usages lens. Kept free of the vscode module so it can be unit-tested.
-
-/** Values of vscode.SymbolKind. */
 export const SymbolKind = {
   File: 0,
   Module: 1,
@@ -38,10 +35,10 @@ export interface SymbolLike {
 export interface LensTarget {
   name: string;
   kind: number;
-  /** Names of the enclosing declarations, e.g. `HomeViewModel/Companion`; part of the cache identity. */
+
   container: string;
   position: PositionLike;
-  /** Whether an "implementations" lens makes sense (interfaces, abstract/open/sealed declarations). */
+
   implementable: boolean;
 }
 
@@ -63,9 +60,6 @@ const MEMBERS = new Set<number>([SymbolKind.Method, SymbolKind.Function, SymbolK
 
 const OPEN_MODIFIER = /\b(abstract|open|sealed)\b/;
 
-/**
- * @param lineAt text of a line in the document, used to read `abstract`/`open`/`sealed` modifiers.
- */
 export function lensTargets(symbols: SymbolLike[], lineAt: (line: number) => string): LensTarget[] {
   const targets: LensTarget[] = [];
   const visit = (symbol: SymbolLike, container: string[], parentKind: number | undefined) => {
@@ -76,7 +70,7 @@ export function lensTargets(symbols: SymbolLike[], lineAt: (line: number) => str
       !companion &&
       (TYPES.has(symbol.kind) || MEMBERS.has(symbol.kind) || (symbol.kind === SymbolKind.Variable && topLevel));
     if (isTarget) {
-      const declaration = declarationText(symbol, lineAt);
+      const declaration = stripCommentsAndAnnotations(declarationText(symbol, lineAt));
       const implementable =
         symbol.kind === SymbolKind.Interface ||
         (TYPES.has(symbol.kind) && OPEN_MODIFIER.test(declaration)) ||
@@ -97,7 +91,6 @@ export function lensTargets(symbols: SymbolLike[], lineAt: (line: number) => str
   return targets;
 }
 
-/** Text from the start of the declaration (annotations and modifiers) up to the symbol's name. */
 function declarationText(symbol: SymbolLike, lineAt: (line: number) => string): string {
   const first = symbol.range.start.line;
   const last = symbol.selectionRange.start.line;
@@ -107,6 +100,135 @@ function declarationText(symbol: SymbolLike, lineAt: (line: number) => string): 
     lines.push(line === last ? text.slice(0, symbol.selectionRange.start.character) : text);
   }
   return lines.join('\n');
+}
+
+export function stripCommentsAndAnnotations(text: string): string {
+  const out: string[] = [];
+  let i = 0;
+  const len = text.length;
+
+  const skipLineComment = () => {
+    i += 2;
+    while (i < len && text[i] !== '\n') i++;
+  };
+
+  const skipBlockComment = () => {
+    i += 2;
+    let depth = 1;
+    while (i < len && depth > 0) {
+      if (text[i] === '/' && text[i + 1] === '*') {
+        depth++;
+        i += 2;
+      } else if (text[i] === '*' && text[i + 1] === '/') {
+        depth--;
+        i += 2;
+      } else {
+        i++;
+      }
+    }
+  };
+
+  const skipString = () => {
+    if (text.startsWith('"""', i)) {
+      i += 3;
+      while (i < len) {
+        if (text.startsWith('"""', i)) {
+          i += 3;
+          while (i < len && text[i] === '"') i++;
+          return;
+        }
+        i++;
+      }
+      return;
+    }
+    const quote = text[i]!;
+    i++;
+    while (i < len && text[i] !== quote) {
+      if (text[i] === '\\') i++;
+      i++;
+    }
+    if (i < len) i++;
+  };
+
+  const skipBalanced = (open: string, close: string) => {
+    i++;
+    let depth = 1;
+    while (i < len && depth > 0) {
+      const ch = text[i]!;
+      if (ch === '/' && text[i + 1] === '/') skipLineComment();
+      else if (ch === '/' && text[i + 1] === '*') skipBlockComment();
+      else if (ch === '"' || ch === "'") skipString();
+      else if (ch === open) {
+        depth++;
+        i++;
+      } else if (ch === close) {
+        depth--;
+        i++;
+      } else {
+        i++;
+      }
+    }
+  };
+
+  const skipWhitespace = () => {
+    while (i < len && /\s/.test(text[i]!)) i++;
+  };
+
+  const skipIdentifier = () => {
+    if (i < len && text[i] === '`') {
+      i++;
+      while (i < len && text[i] !== '`') i++;
+      if (i < len) i++;
+      return;
+    }
+    while (i < len && /[\w$]/.test(text[i]!)) i++;
+  };
+
+  const skipAnnotationBody = () => {
+    skipIdentifier();
+    while (i < len && text[i] === '.') {
+      i++;
+      skipIdentifier();
+    }
+    skipWhitespace();
+    if (i < len && text[i] === '<') {
+      skipBalanced('<', '>');
+      skipWhitespace();
+    }
+    if (i < len && text[i] === '(') {
+      skipBalanced('(', ')');
+    }
+  };
+
+  while (i < len) {
+    const ch = text[i]!;
+    if (ch === '/' && text[i + 1] === '/') {
+      skipLineComment();
+      out.push(' ');
+    } else if (ch === '/' && text[i + 1] === '*') {
+      skipBlockComment();
+      out.push(' ');
+    } else if (ch === '@') {
+      i++;
+      const start = i;
+      skipIdentifier();
+      if (i < len && text[i] === ':') {
+        i++;
+        skipWhitespace();
+        if (i < len && text[i] === '[') skipBalanced('[', ']');
+        else skipAnnotationBody();
+      } else {
+        i = start;
+        if (i < len && text[i] === '[') skipBalanced('[', ']');
+        else skipAnnotationBody();
+      }
+      out.push(' ');
+    } else {
+      out.push(ch);
+      i++;
+    }
+  }
+  return out.join('');
 }
 
 export function usagesTitle(count: number): string {

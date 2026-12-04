@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.setup
 
 import org.eclipse.lsp4j.InitializeParams
@@ -27,7 +17,7 @@ fun scenario(
     projectName: String,
     testCase: (server: KotlinLanguageServer, client: LanguageClient, projectUrl: String, notifier: KotlinLanguageServerNotifier) -> Unit
 ) {
-    // Setup
+
     val cwd = Paths.get("").toAbsolutePath().toString()
     val jdkHome = System.getProperty("java.home")
     val moduleContents = """
@@ -76,11 +66,10 @@ fun scenario(
     server.initialize(initParams).join()
     server.initialized(InitializedParams())
 
-    // Run test case
     try {
         testCase(server, client, "file://$cwd/test-projects/$projectName", notifier)
     } finally {
-        // Cleanup
+
         server.shutdown().join()
         moduleFile.delete()
         removeCacheFolder("$cwd/test-projects/$projectName")

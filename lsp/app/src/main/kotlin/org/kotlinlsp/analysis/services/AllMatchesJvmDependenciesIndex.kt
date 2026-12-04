@@ -1,15 +1,3 @@
-/*
- * Copyright 2010-2025 JetBrains s.r.o. and Kotlin Programming Language contributors.
- * Ported 2026 by Koda Studio contributors from KotlinStandaloneJvmDependenciesIndex (Kotlin v2.4.20,
- * analysis/analysis-api-standalone/analysis-api-standalone-base), which is internal to the Analysis API.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.analysis.services
 
 import com.github.benmanes.caffeine.cache.Caffeine
@@ -25,19 +13,12 @@ import com.intellij.openapi.vfs.VirtualFileManager
 import java.io.File
 import java.util.EnumSet
 
-/**
- * Finds *every* class file with a given name across all roots. The compiler's `JvmDependenciesIndexImpl` stops at the
- * first one, which is right for a compiler with one classpath but wrong here: the index spans all modules, and when
- * two modules use different versions of a library (e.g. kotlinx-coroutines 1.9.0 and 1.10.2), the first match may lie
- * outside the use-site module's scope, which then filters it out and the class doesn't resolve at all.
- */
 class AllMatchesJvmDependenciesIndex(roots: List<JavaRoot>) : JvmDependenciesIndexBase(roots) {
-    /** Per package: dot-separated relative class name → all virtual files of that class. */
+
     private val classVirtualFilesByPackage = Caffeine.newBuilder()
         .maximumSize(CACHE_SIZE)
         .build<FqName, Map<String, List<VirtualFile>>>()
 
-    /** Forgets the per-package listings, after Java files were added or removed. */
     fun invalidate() = classVirtualFilesByPackage.invalidateAll()
 
     override fun findClassVirtualFiles(classId: ClassId, acceptedExtensions: JavaFileExtensions): Collection<VirtualFile> {
@@ -47,7 +28,6 @@ class AllMatchesJvmDependenciesIndex(roots: List<JavaRoot>) : JvmDependenciesInd
         return files.filter { file -> file.extension?.let { it in acceptedExtensions } == true }
     }
 
-    /** Nested classes are `A$B` on disk; names are stored with dots, so `$` in a requested name is treated as a dot too. */
     private fun virtualFilesForClass(classId: ClassId, files: Map<String, List<VirtualFile>>): List<VirtualFile> {
         val relativeClassName = classId.relativeClassName.asString()
         files[relativeClassName]?.let { return it }
@@ -80,8 +60,7 @@ class AllMatchesJvmDependenciesIndex(roots: List<JavaRoot>) : JvmDependenciesInd
                 add(virtualFile)
                 true
             }
-            // Source folders are listed from disk: the base index keeps the directories it found, and those keep their
-            // first listing, so a Java file added later (generated code, a new file) was never found.
+
             val relativePath = packageFqName.asString().replace('.', File.separatorChar)
             for (root in sourceRoots) {
                 File(root, relativePath).listFiles { file -> file.isFile }?.forEach { file ->

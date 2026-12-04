@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.buildsystem
 
 import com.google.gson.Gson
@@ -43,7 +33,7 @@ class GradleBuildSystem(
         const val PROGRESS_TOKEN = "GradleBuildSystem"
     }
 
-    private val androidVariant = "debug"    // TODO Make it a config parameter
+    private val androidVariant = "debug"
 
     override val markerFiles: List<String> = listOf(
         "$rootFolder/build.gradle", "$rootFolder/build.gradle.kts",
@@ -75,15 +65,12 @@ class GradleBuildSystem(
                 )
             }, OperationType.PROJECT_CONFIGURATION)
 
-        // Only add init script and Android variant if it's an Android project
         if (isAndroidProject) {
             modelBuilder.withArguments("--init-script", initScript!!.absolutePath, "-DandroidVariant=${androidVariant}")
         }
 
         val ideaProject = modelBuilder.blockingGetWithProgress(progressNotifier)
 
-        // For Android projects, ensure required AGP intermediates (e.g., R.jar, classes.jar) exist.
-        // Target ONLY modules that have missing jar entries referenced on compile classpaths.
         if (isAndroidProject) {
             try {
                 val marker = getCachePath(rootFolder).resolve(".first_assemble_done").toFile()
@@ -97,7 +84,7 @@ class GradleBuildSystem(
                         .map { it.removePrefix("jar:") }
                         .filter { it.startsWith(projectRoot) && it.contains("/build/intermediates/") }
                         .mapNotNull { jarPath ->
-                            // derive module name from .../<module>/build/...
+
                             val rel = jarPath.removePrefix(projectRoot)
                             val moduleName = rel.substringBefore("/build/")
                             val file = File(jarPath)
@@ -112,7 +99,7 @@ class GradleBuildSystem(
                             PROGRESS_TOKEN,
                             "[GRADLE] First-run assemble (targeted by missing jars) for tasks: ${tasks.joinToString()}"
                         )
-                        // Run as a single build invocation; if it fails, try per-task fallback
+
                         try {
                             connection.newBuild().forTasks(*tasks.toTypedArray()).withArguments("-x", "lint", "-x", "test").run()
                         } catch (_: Throwable) {
@@ -125,12 +112,11 @@ class GradleBuildSystem(
                     marker.writeText("done")
                 }
             } catch (_: Throwable) {
-                // Best-effort: do not fail project resolution if assemble fails
+
             }
         }
         val modules = mutableMapOf<String, SerializedModule>()
 
-        // Register the JDK module
         val jdk = ideaProject.javaLanguageSettings.jdk
         if(jdk != null) {
             val jdkModule = SerializedModule(
@@ -145,31 +131,26 @@ class GradleBuildSystem(
             modules[jdkModule.id] = jdkModule
         }
 
-        // Process each module from the idea project
         ideaProject.modules.forEach { module ->
             val contentRoot =
-                module.contentRoots.first()   // Don't know in which cases we would have multiple contentRoots
+                module.contentRoots.first()
 
-            // Extra source dependencies can be specified in the source directories with the jar: prefix, it is a workaround
-            // as the init script cannot add new dependencies the normal way
             val (ideaSourceDirs, ideaExtraSourceDeps) = contentRoot
                 .sourceDirectories
                 .partition { !it.directory.toString().startsWith("jar:") }
 
-            // Don't process empty modules
             if (ideaSourceDirs.isEmpty()) return@forEach
 
             val (ideaTestDeps, ideaSourceDeps) = module
                 .dependencies
                 .filterIsInstance<IdeaSingleEntryLibraryDependency>()
-                .filter { it.scope.scope != "RUNTIME" } // We don't need runtime deps for a LSP
+                .filter { it.scope.scope != "RUNTIME" }
                 .partition { it.scope.scope == "TEST" }
 
             val ideaSourceModuleDeps = module
                 .dependencies
                 .filterIsInstance<IdeaModuleDependency>()
 
-            // Register regular dependencies
             (ideaTestDeps.asSequence() + ideaSourceDeps.asSequence()).forEach {
                 val id = it.gradleModuleVersion.formatted()
                 if (modules.containsKey(id)) return@forEach
@@ -185,7 +166,6 @@ class GradleBuildSystem(
                 )
             }
 
-            // Register extra dependencies
             ideaExtraSourceDeps.forEach {
                 val path = it.directory.toString().removePrefix("jar:")
                 if (modules.containsKey(path)) return@forEach
@@ -196,12 +176,11 @@ class GradleBuildSystem(
                     dependencies = emptyList(),
                     isJdk = false,
                     javaVersion = ideaProject.jdkName,
-                    sourceRoots = null, // Extra dependencies typically don't have source JARs
+                    sourceRoots = null,
                     contentRoots = listOf(path)
                 )
             }
 
-            // Register source module
             val isAndroidModule = isAndroidProject && ideaExtraSourceDeps.isNotEmpty()
             val sourceModuleId = module.name
             val sourceDirs = ideaSourceDirs.map { it.directory.absolutePath }
@@ -218,8 +197,7 @@ class GradleBuildSystem(
                             emptySequence()
                         }
                     ).plus(
-                        // Normalize module dependency names. Tooling may return paths like ":lyricsService";
-                        // our module ids use the plain module name (e.g., "lyricsService").
+
                         ideaSourceModuleDeps.map { dep -> dep.targetModuleName.substringAfterLast(":") }
                     )
             modules[sourceModuleId] = SerializedModule(
@@ -228,11 +206,10 @@ class GradleBuildSystem(
                 dependencies = sourceDeps.toList(),
                 contentRoots = sourceDirs,
                 sourceRoots = sourceDirs,
-                kotlinVersion = LanguageVersion.KOTLIN_2_1.versionString,   // TODO Figure out this
+                kotlinVersion = LanguageVersion.KOTLIN_2_1.versionString,
                 javaVersion = ideaProject.jdkName
             )
 
-            // Register test module
             if (contentRoot.testDirectories.isNotEmpty()) {
                 val testModuleId = "${sourceModuleId}-test"
                 val testDirs = contentRoot.testDirectories.map { it.directory.absolutePath }
@@ -247,7 +224,7 @@ class GradleBuildSystem(
                     dependencies = testDeps.toList(),
                     contentRoots = testDirs,
                     sourceRoots = testDirs,
-                    kotlinVersion = LanguageVersion.KOTLIN_2_1.versionString,   // TODO Figure out this
+                    kotlinVersion = LanguageVersion.KOTLIN_2_1.versionString,
                     javaVersion = ideaProject.jdkName
                 )
             }
@@ -271,14 +248,13 @@ private fun GradleModuleVersion.formatted(): String = "$group:$name:${version}"
 
 private fun findJdkSourcesPath(jdkHomePath: String): List<String>? {
     val jdkHome = File(jdkHomePath)
-    
-    // Common locations for JDK source files
+
     val possibleSourcePaths = listOf(
-        File(jdkHome, "lib/src.zip"),           // Oracle JDK/OpenJDK
-        File(jdkHome, "src.zip"),               // Some distributions
-        File(jdkHome.parentFile, "src.zip"),    // Some installations
+        File(jdkHome, "lib/src.zip"),
+        File(jdkHome, "src.zip"),
+        File(jdkHome.parentFile, "src.zip"),
     )
-    
+
     return possibleSourcePaths
         .filter { it.exists() }
         .map { it.absolutePath }
@@ -351,7 +327,6 @@ private fun getInitScriptFile(rootFolder: String): File {
 private fun isAndroidProject(rootFolder: String): Boolean {
     val rootDir = File(rootFolder)
 
-    // Check for Android in build files and version catalog
     val filesToCheck = listOf(
         "build.gradle",
         "build.gradle.kts",
@@ -367,7 +342,7 @@ private fun isAndroidProject(rootFolder: String): Boolean {
                     return true
                 }
             } catch (e: Exception) {
-                // Skip files that can't be read
+
                 continue
             }
         }
@@ -375,7 +350,6 @@ private fun isAndroidProject(rootFolder: String): Boolean {
 
     return false
 }
-
 
 private fun ModelBuilder<IdeaProject>.blockingGetWithProgress(progressNotifier: ProgressNotifier): IdeaProject {
     val latch = CountDownLatch(1)

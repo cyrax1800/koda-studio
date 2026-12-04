@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Koda Studio contributors
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.actions
 
 import com.intellij.lang.java.JavaLanguage
@@ -24,11 +14,6 @@ import org.kotlinlsp.common.uriToPath
 import org.kotlinlsp.index.Index
 import java.io.File
 
-/**
- * Go to definition inside a library's Java source that go to definition opened (`AppCompatActivity.java`, under the
- * index's `decompiled/` folder): the file is parsed as Java and its references resolved against all libraries, so a
- * click leads to a declaration in the same file, or to another library class's source (or decompiled class).
- */
 fun javaSourceDefinition(project: Project, uri: String, position: Position, index: Index): List<Location>? {
     val file = runCatching { File(uri.uriToPath()) }.getOrNull()?.takeIf { it.isFile } ?: return null
     val text = file.readText()
@@ -39,7 +24,7 @@ fun javaSourceDefinition(project: Project, uri: String, position: Position, inde
         ?: listOfNotNull(reference.resolve())
     return targets.mapNotNull { target ->
         when {
-            // A declaration in this file: a field, method, inner class or local variable.
+
             target.containingFile == psiFile -> locationIn(uri, text, target)
             else -> libraryLocation(target, index)
         }
@@ -62,4 +47,3 @@ private fun positionOf(text: String, offset: Int): Position {
     val line = text.substring(0, offset).count { it == '\n' }
     return Position(line, offset - (text.lastIndexOf('\n', offset - 1) + 1))
 }
-

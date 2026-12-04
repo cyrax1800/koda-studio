@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.common
 
 import kotlinx.coroutines.Dispatchers
@@ -16,4 +6,3 @@ object CustomDispatcher {
     private val cores = Runtime.getRuntime().availableProcessors()
     val cpu = Dispatchers.Default.limitedParallelism((cores * 2/3).coerceAtMost(8))
 }
-

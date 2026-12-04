@@ -1,5 +1,3 @@
-// Runs inside the VS Code extension host (see run.mjs). Fails by throwing. What it checks and times comes from the
-// project's profile (profiles/<project>.cjs); the timings go to the results file run.mjs names.
 const assert = require('node:assert');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -20,7 +18,6 @@ async function poll(what, minutes, attempt, intervalMs = 2000) {
   throw new Error(`timed out waiting for ${what}: ${JSON.stringify(last?.detail ?? last).slice(0, 2000)}`);
 }
 
-/** Resident memory (MB) of our Kotlin server processes, the ones started from this extension's server/ folder. */
 function serverRssMb(serverDir) {
   try {
     const out = execFileSync('ps', ['-axo', 'rss=,command='], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
@@ -60,8 +57,7 @@ exports.run = async function run() {
 
   try {
     const started = Date.now();
-    // A Gradle sync when asked (`--sync`) or when the project was never synced; otherwise the last sync is used, as
-    // on a normal start.
+
     if (process.env.KODA_E2E_SYNC === '1' || !api.syncService.lastModel()) {
       const ok = await vscode.commands.executeCommand('kodaStudio.sync');
       assert.strictEqual(ok, true, `sync failed: ${JSON.stringify(api.syncService.state)}`);
@@ -70,7 +66,7 @@ exports.run = async function run() {
 
     await poll('Kotlin server', 5, async () => ({ ok: api.server.state === 'running', detail: api.server.state }));
     record('server started', Date.now() - started);
-    // Ready, after the one restart that follows indexing libraries (restartRecommended).
+
     let ready = 0;
     await poll('index ready', profile.minutes.ready, async () => {
       const progress = api.server.progress;
@@ -96,13 +92,12 @@ exports.run = async function run() {
         .filter((d) => d.severity === vscode.DiagnosticSeverity.Error)
         .map((d) => `L${d.range.start.line + 1} ${d.message}`);
     const labelsOf = (list) => (list?.items ?? []).map((i) => (typeof i.label === 'string' ? i.label : i.label.label));
-    /** Undoes edits made for a check: the files are never saved. */
+
     const revert = async (document) => {
       await vscode.window.showTextDocument(document);
       await vscode.commands.executeCommand('workbench.action.files.revert');
     };
 
-    // Errors: time until a file's first diagnostics arrive after opening it, then none may be errors.
     for (const entry of profile.clean) {
       const { file, budgetMs } = typeof entry === 'string' ? { file: entry } : entry;
       const opened = Date.now();
@@ -114,8 +109,7 @@ exports.run = async function run() {
         vscode.languages.onDidChangeDiagnostics((e) => {
           if (e.uris.some((u) => u.fsPath === target)) published = Date.now();
         }),
-        // A file without problems may publish an empty set, which VS Code doesn't report as a change: the status
-        // bar's "analyzing <file>" ending says the check is done too.
+
         api.server.onDidChangeProgress((progress) => {
           if (progress.analyzing === path.basename(file)) sawAnalyzing = true;
           else if (sawAnalyzing && !analyzedAt) analyzedAt = Date.now();
@@ -124,7 +118,7 @@ exports.run = async function run() {
       const document = await open(file);
       await poll(`diagnostics of ${file}`, 5, async () => ({ ok: published > 0 || analyzedAt > 0 }), 200);
       const firstAt = Math.min(published || Infinity, analyzedAt || Infinity);
-      // Then until they settle (a later run replaces the first).
+
       await poll(`settled diagnostics of ${file}`, 5, async () => ({ ok: Date.now() - Math.max(published, analyzedAt) > 3000 }), 500);
       subscriptions.forEach((s) => s.dispose());
       record(`errors shown: ${path.basename(file)}`, firstAt - opened, { budgetMs });
@@ -132,7 +126,25 @@ exports.run = async function run() {
       check(errors.length === 0, `errors in ${path.basename(file)}: ${errors.slice(0, 10).join(' | ')}`);
     }
 
-    // Completion, typed one character at a time.
+    for (const s of profile.documentSymbols ?? []) {
+      const document = await open(s.file);
+      const asked = Date.now();
+      const syms = (await vscode.commands.executeCommand('vscode.executeDocumentSymbolProvider', document.uri)) ?? [];
+      record(`documentSymbol: ${s.name}`, Date.now() - asked, { budgetMs: s.budgetMs, note: `${syms.length} symbols` });
+      const names = syms.map((x) => x.name);
+      const missing = s.expect.filter((e) => !names.includes(e));
+      check(missing.length === 0, `documentSymbol ${s.name}: missing ${missing.join(', ')}; got ${names.join(', ')}`);
+    }
+
+    for (const w of profile.workspaceSymbols ?? []) {
+      const asked = Date.now();
+      const syms = (await vscode.commands.executeCommand('vscode.executeWorkspaceSymbolProvider', w.query)) ?? [];
+      record(`workspaceSymbol: ${w.name}`, Date.now() - asked, { budgetMs: w.budgetMs, note: `${syms.length} symbols` });
+      const names = syms.map((x) => x.name);
+      const missing = w.expect.filter((e) => !names.includes(e));
+      check(missing.length === 0, `workspaceSymbol ${w.name}: missing ${missing.join(', ')}; got ${names.join(', ')}`);
+    }
+
     for (const c of profile.completions) {
       const document = await open(c.file);
       const start = at(document, c.find, c.offset);
@@ -157,7 +169,6 @@ exports.run = async function run() {
       void lastKey;
     }
 
-    // Edits must not leave wrong errors behind: the files typed in are checked again once their errors settle.
     for (const file of [...new Set(profile.completions.filter((c) => c.insert || c.type).map((c) => c.file))]) {
       const document = await open(file);
       await sleep(5000);
@@ -217,7 +228,6 @@ exports.run = async function run() {
       log(`optimize imports: ${organize.length} action(s), format: ${formatting.length} edit(s)`);
     }
 
-    // Restarting on purpose must not look like a crash, and completion must come back.
     const restarted = Date.now();
     await vscode.commands.executeCommand('kodaStudio.restartServer');
     check(api.server.state === 'running', `after restart: ${api.server.state}`);

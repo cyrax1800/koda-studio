@@ -1,12 +1,9 @@
-// Shape of model.json written by koda-sync (sidecar/src/main/kotlin/koda/sync/SyncAction.kt)
-// and the init script (gradle/koda.init.gradle).
-
 export interface ProjectModel {
   schemaVersion: 1;
   rootDir: string;
   rootProjectName: string;
   gradleVersion?: string;
-  /** JDK the Gradle daemon ran on. */
+
   javaHome?: string;
   requestedVariant?: string;
   projects: GradleProjectModel[];
@@ -64,10 +61,10 @@ export interface ProjectExtras {
   projectPath: string;
   kind: 'android' | 'jvm' | 'other';
   variant?: string;
-  /** Version of the Kotlin Gradle plugin (`kotlin.coreLibrariesVersion`), if Kotlin is applied. */
+
   kotlinPluginVersion?: string | null;
   problems: SyncProblem[];
-  /** Android: keys of AndroidComponentKind. JVM: "main" | "test". */
+
   components?: Record<string, ExtrasComponent>;
   tasks?: string[];
 }
@@ -77,7 +74,7 @@ export interface ExtrasComponent {
   libraries?: ExternalLibrary[];
   projectDependencies?: { path: string; build: string }[];
   kotlin?: KotlinOptions | null;
-  // JVM projects only
+
   javaDirs?: string[];
   kotlinDirs?: string[];
   resourceDirs?: string[];
@@ -87,7 +84,7 @@ export interface ExtrasComponent {
 }
 
 export interface ExternalLibrary {
-  /** `group:module:version` for module components, otherwise the component's display name. */
+
   id: string;
   group?: string;
   module?: string;

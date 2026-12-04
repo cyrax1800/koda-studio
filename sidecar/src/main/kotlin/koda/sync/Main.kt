@@ -3,19 +3,18 @@ package koda.sync
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import org.gradle.tooling.CancellationTokenSource
 import org.gradle.tooling.GradleConnector
+import org.gradle.tooling.ProgressListener
 import org.gradle.tooling.ProjectConnection
-import org.gradle.tooling.model.build.BuildEnvironment
 import java.io.File
-import java.io.OutputStream
 import java.io.PrintStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.system.exitProcess
 
-/**
- * koda-sync: exports an Android Gradle project's IDE model for Koda Studio.
- *
- * Writes JSON event lines to stdout (`{"event": ...}`); Gradle's own output goes to stderr.
- */
 private class Options(
   val projectDir: File,
   val initScript: File,
@@ -24,13 +23,25 @@ private class Options(
   val javaHome: File?,
   val generate: String,
   val gradleArgs: List<String>,
-  /** Stop the Gradle daemon this sync started once it's done: the Kotlin server indexes next and needs the memory. */
   val stopDaemon: Boolean,
-  /** Download the `-sources.jar` of every library (the init script's `koda.downloadSources`). */
   val downloadSources: Boolean,
 )
 
 private val events: PrintStream = PrintStream(System.out, true, Charsets.UTF_8)
+
+private val ANDROID_COMPONENTS = listOf("main", "unitTest", "androidTest", "testFixtures")
+
+private val JVM_FULL_TASKS = listOf(
+  "kspKotlin",
+  "kaptKotlin",
+  "kspTestKotlin",
+  "kaptTestKotlin",
+  "kspKotlinJvm",
+  "kspTestKotlinJvm",
+  "kspCommonMainKotlinMetadata",
+  "generateProto",
+  "generateTestProto",
+)
 
 fun main(args: Array<String>) {
   val options = try {
@@ -39,11 +50,19 @@ fun main(args: Array<String>) {
     emit("error", "stage" to "arguments", "message" to (e.message ?: "bad arguments"))
     exitProcess(2)
   }
-  // Keep stdout for events only; anything else printing to System.out would corrupt the stream.
   System.setOut(PrintStream(System.err, true, Charsets.UTF_8))
 
   val cancellation = GradleConnector.newCancellationTokenSource()
-  Runtime.getRuntime().addShutdownHook(Thread { cancellation.cancel() })
+  val finished = CountDownLatch(1)
+  val normalExit = AtomicBoolean(false)
+  val shuttingDown = AtomicBoolean(false)
+
+  Runtime.getRuntime().addShutdownHook(Thread {
+    if (normalExit.get()) return@Thread
+    shuttingDown.set(true)
+    cancellation.cancel()
+    finished.await(5, TimeUnit.SECONDS)
+  })
 
   val connector = GradleConnector.newConnector().forProjectDirectory(options.projectDir)
   val exitCode = try {
@@ -53,35 +72,40 @@ fun main(args: Array<String>) {
     } finally {
       if (options.stopDaemon) {
         emit("phase", "name" to "stop-daemon")
-        // Stops the daemon of this sync's connection (only open connections are), then closes it.
-        runCatching { connector.disconnect() }.onFailure { emit("warning", "message" to "Could not stop the Gradle daemon: ${it.describe()}") }
+        runCatching { connector.disconnect() }.onFailure {
+          emit("warning", "message" to "Could not stop the Gradle daemon: ${it.describe()}")
+        }
       }
-      connection.close()
+      try {
+        connection.close()
+      } catch (_: Throwable) {
+      }
     }
   } catch (e: Throwable) {
-    emit("error", "stage" to "sync", "message" to e.describe())
+    if (!shuttingDown.get()) {
+      emit("error", "stage" to "sync", "message" to e.describe())
+    }
     1
+  } finally {
+    normalExit.set(true)
+    finished.countDown()
   }
-  exitProcess(exitCode)
+  if (!shuttingDown.get()) {
+    exitProcess(exitCode)
+  }
 }
 
 private fun sync(
   connection: ProjectConnection,
   options: Options,
-  cancellation: org.gradle.tooling.CancellationTokenSource,
+  cancellation: CancellationTokenSource,
 ): Int {
-  emit("phase", "name" to "environment")
-  val environment = connection.model(BuildEnvironment::class.java).also { builder ->
-    options.javaHome?.let(builder::setJavaHome)
-    builder.withCancellationToken(cancellation.token())
-  }.get()
-
   emit("phase", "name" to "model")
+  val parallelArgs = withParallelDefault(options.gradleArgs)
   val modelArguments = buildList {
     add("--init-script"); add(options.initScript.absolutePath)
     add("--no-configuration-cache")
     add("-Dorg.gradle.configureondemand=false")
-    // The properties Android Studio sends during sync: models only, lenient dependency resolution.
     add("-Pandroid.injected.build.model.only=true")
     add("-Pandroid.injected.build.model.only.advanced=true")
     add("-Pandroid.injected.build.model.only.versioned=3")
@@ -89,40 +113,40 @@ private fun sync(
     add("-Pandroid.injected.invoked.from.ide=true")
     add("-Pandroid.injected.build.model.disable.src.download=true")
     if (options.downloadSources) add("-Pkoda.downloadSources=true")
-    addAll(options.gradleArgs)
+    addAll(parallelArgs)
   }
   val modelJson = connection.action(SyncAction(options.variant)).also { action ->
     action.withArguments(modelArguments)
     options.javaHome?.let(action::setJavaHome)
     action.setStandardOutput(System.err)
     action.setStandardError(System.err)
-    action.addProgressListener(org.gradle.tooling.ProgressListener { event -> progress(event.description) })
+    action.addProgressListener(ProgressListener { event -> progress(event.description) })
     action.withCancellationToken(cancellation.token())
   }.run()
 
   val model = JsonParser.parseString(modelJson).asJsonObject
-  model.addProperty("gradleVersion", environment.gradle.gradleVersion)
-  model.addProperty("javaHome", environment.java.javaHome.absolutePath)
+  if (!model.has("javaHome") || model.get("javaHome").isJsonNull) {
+    options.javaHome?.let { model.addProperty("javaHome", it.absolutePath) }
+  }
   options.out.parentFile?.mkdirs()
   options.out.writeText(model.toString())
   emit("model", "path" to options.out.absolutePath)
 
   if (options.generate != "none") {
-    val tasks = generationTasks(model, full = options.generate == "full")
+    val tasks = generationTasks(model, options.generate)
     emit("phase", "name" to "generate", "tasks" to tasks)
     if (tasks.isNotEmpty()) {
       try {
         connection.newBuild().also { build ->
           build.forTasks(*tasks.toTypedArray())
-          build.withArguments(buildList { add("--continue"); addAll(options.gradleArgs) })
+          build.withArguments(buildList { add("--continue"); addAll(parallelArgs) })
           options.javaHome?.let(build::setJavaHome)
           build.setStandardOutput(System.err)
           build.setStandardError(System.err)
-          build.addProgressListener(org.gradle.tooling.ProgressListener { event -> progress(event.description) })
+          build.addProgressListener(ProgressListener { event -> progress(event.description) })
           build.withCancellationToken(cancellation.token())
         }.run()
       } catch (e: Exception) {
-        // The model is still usable; missing generated files only leave some symbols unresolved.
         emit("warning", "stage" to "generate", "message" to e.describe())
       }
     }
@@ -131,30 +155,110 @@ private fun sync(
   return 0
 }
 
-/**
- * Tasks that produce the generated sources and class jars a variant's code compiles against.
- * "light" skips `generate<V>Sources`: with AGP's built-in Kotlin it depends on KSP, which compiles upstream modules.
- */
-internal fun generationTasks(model: JsonObject, full: Boolean): List<String> {
+internal fun withParallelDefault(gradleArgs: List<String>): List<String> {
+  val parallelDisabled = gradleArgs.any { it == "--no-parallel" || it == "-Dorg.gradle.parallel=false" }
+  val hasParallel = gradleArgs.any {
+    it == "--no-parallel" || it == "--parallel" || it.startsWith("-Dorg.gradle.parallel=")
+  }
+  val hasToolingParallel = gradleArgs.any { it.startsWith("-Dorg.gradle.tooling.parallel=") }
+  val prefix = buildList {
+    if (!hasParallel) add("-Dorg.gradle.parallel=true")
+    if (!hasToolingParallel && !parallelDisabled) add("-Dorg.gradle.tooling.parallel=true")
+  }
+  return prefix + gradleArgs
+}
+
+internal fun generationTasks(model: JsonObject, full: Boolean): List<String> =
+  generationTasks(model, if (full) "full" else "light")
+
+internal fun generationTasks(model: JsonObject, generate: String): List<String> {
+  if (generate == "none") return emptyList()
+  val full = generate == "full"
+  val projects = model.getAsJsonArray("projects") ?: return emptyList()
   val tasks = mutableListOf<String>()
-  for (projectElement in model.getAsJsonArray("projects")) {
+
+  for (projectElement in projects) {
     val project = projectElement.asJsonObject
-    val android = project.getAsJsonObject("android") ?: continue
-    val extras = project.getAsJsonObject("extras") ?: continue
-    val existing = extras.getAsJsonArray("tasks")?.map { it.asString }?.toSet() ?: continue
-    val variant = android.get("selectedVariant")?.asString ?: continue
-    val v = variant.replaceFirstChar { it.uppercaseChar() }
-    val wanted = mutableListOf("generate${v}BuildConfig", "compile${v}Aidl", "dataBindingGenBaseClasses$v")
-    wanted += rTaskName(android) ?: "generate${v}RFile"
-    if (rTaskName(android) == null) wanted += "process${v}Resources"
-    if (full) wanted += listOf("generate${v}Sources", "ksp${v}Kotlin", "kapt${v}Kotlin")
-    val prefix = project.get("path").asString.let { if (it == ":") "" else it }
-    for (name in wanted.distinct()) if (name in existing) tasks += "$prefix:$name"
+    val path = project.get("path")?.takeIf { !it.isJsonNull }?.asString ?: continue
+    val prefix = if (path == ":") "" else path
+    val extras = project.getAsJsonObject("extras")
+    val existing = extras?.getAsJsonArray("tasks")?.map { it.asString }?.toSet().orEmpty()
+    val android = project.getAsJsonObject("android")
+
+    if (android != null) {
+      val variant = android.get("selectedVariant")?.takeIf { !it.isJsonNull }?.asString ?: continue
+      val v = variant.replaceFirstChar { it.uppercaseChar() }
+      val selected = LinkedHashSet<String>()
+
+      val guessedLight = mutableListOf("generate${v}BuildConfig", "compile${v}Aidl", "dataBindingGenBaseClasses$v")
+      val rTask = rTaskName(android)
+      if (rTask != null) {
+        guessedLight += rTask
+      } else {
+        guessedLight += "generate${v}RFile"
+        guessedLight += "process${v}Resources"
+      }
+      for (name in guessedLight) {
+        if (name in existing) selected += name
+      }
+
+      val components = android.getAsJsonObject("components")
+      val mainComponent = components?.getAsJsonObject("main")
+      val mainSourceGen = mainComponent?.get("sourceGenTaskName")?.takeIf { !it.isJsonNull }?.asString
+      mainComponent?.getAsJsonArray("ideSetupTaskNames")?.forEach { elem ->
+        val name = elem.asString
+        if (isSafeTaskName(name) && name != mainSourceGen && !isHeavyTask(name)) {
+          selected += name
+        }
+      }
+
+      if (full) {
+        for (kind in ANDROID_COMPONENTS) {
+          val comp = components?.getAsJsonObject(kind) ?: continue
+          comp.get("sourceGenTaskName")?.takeIf { !it.isJsonNull }?.asString?.let { name ->
+            if (isSafeTaskName(name) && !isCompileTask(name)) selected += name
+          }
+          comp.getAsJsonArray("ideSetupTaskNames")?.forEach { elem ->
+            val name = elem.asString
+            if (isSafeTaskName(name) && !isCompileTask(name)) selected += name
+          }
+        }
+        val guessedFull = listOf(
+          "generate${v}Sources",
+          "ksp${v}Kotlin",
+          "kapt${v}Kotlin",
+          "ksp${v}UnitTestKotlin",
+          "kapt${v}UnitTestKotlin",
+          "ksp${v}AndroidTestKotlin",
+          "kapt${v}AndroidTestKotlin",
+          "ksp${v}TestFixturesKotlin",
+          "kapt${v}TestFixturesKotlin",
+        )
+        for (name in guessedFull) {
+          if (name in existing) selected += name
+        }
+      }
+
+      for (name in selected) tasks += "$prefix:$name"
+    } else if (full && existing.isNotEmpty()) {
+      for (name in JVM_FULL_TASKS) {
+        if (name in existing) tasks += "$prefix:$name"
+      }
+    }
   }
   return tasks
 }
 
-/** AGP stores the R jar at `intermediates/<artifact>/<variant>/<task>/R.jar`, so its parent folder names the task. */
+private fun isSafeTaskName(name: String): Boolean =
+  name.isNotBlank() && ':' !in name && name.none(Char::isWhitespace)
+
+private fun isCompileTask(name: String): Boolean =
+  name.startsWith("compile") && (name.endsWith("Kotlin") || name.endsWith("Java") || name.endsWith("JavaWithJavac"))
+
+private fun isHeavyTask(name: String): Boolean =
+  isCompileTask(name) || name.startsWith("ksp") || name.startsWith("kapt") ||
+    (name.startsWith("generate") && name.endsWith("Sources"))
+
 private fun rTaskName(android: JsonObject): String? {
   val folders: JsonArray = android.getAsJsonObject("components")?.getAsJsonObject("main")
     ?.getAsJsonArray("classesFolders") ?: return null
@@ -201,12 +305,13 @@ private fun parseOptions(args: Array<String>): Options {
   )
 }
 
-private var lastProgress = 0L
+private val lastProgress = AtomicLong(0L)
 
 private fun progress(message: String) {
+  if (message.isBlank()) return
   val now = System.currentTimeMillis()
-  if (now - lastProgress < 250 || message.isBlank()) return
-  lastProgress = now
+  val prev = lastProgress.get()
+  if (now - prev < 250 || !lastProgress.compareAndSet(prev, now)) return
   emit("progress", "message" to message)
 }
 
@@ -225,8 +330,3 @@ private fun emit(event: String, vararg fields: Pair<String, Any?>) {
 
 private fun Throwable.describe(): String =
   generateSequence(this) { it.cause }.joinToString(" <- ") { "${it.javaClass.simpleName}: ${it.message}" }.take(4000)
-
-@Suppress("unused")
-private object NullOutput : OutputStream() {
-  override fun write(b: Int) {}
-}

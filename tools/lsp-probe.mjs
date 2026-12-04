@@ -1,30 +1,17 @@
 #!/usr/bin/env node
-// Headless driver for the JetBrains Kotlin language server, used to test imports without the VS Code UI.
-//
-// node tools/lsp-probe.mjs --root <project> [--workspace-json <file>] [--probes <probes.json>]
-//                          [--idle 20] [--timeout 1800] [--system-path <dir>] [--log <file>]
-//                          [--server-cmd "<command> <args>"] [--files-root <dir>] [--init-options <json>]
-//                          [--wait-ready]
-//
-// --server-cmd drives any other language server over stdio instead of JetBrains'. --files-root resolves probe
-// files somewhere other than --root, for servers whose project file must live outside the project.
-//
-// Probe file format: [{ "file": "app/src/main/.../X.kt", "find": "text", "offset": 0,
-//                       "kind": "diagnostics" | "completion" | "references" | "definition" | "hover" }]
-// A completion probe may also have "insert": text typed at the position first (and undone afterwards), and
-// "repeat": n. { "kind": "parallel", "probes": [...] } runs its probes at the same time.
+
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = parseArgs(process.argv.slice(2));
 const root = path.resolve(required(args, 'root'));
 const idleSeconds = Number(args.idle ?? 20);
 const timeoutSeconds = Number(args.timeout ?? 1800);
-const serverCommand = args['server-cmd'] ? String(args['server-cmd']).split(' ').filter(Boolean) : undefined;
-const serverHome = serverCommand ? undefined : args.server ?? findServerHome();
+const serverCommand = args['server-cmd'] ? splitCommand(String(args['server-cmd'])) : undefined;
 const filesRoot = path.resolve(args['files-root'] ?? root);
 const systemPath = args['system-path'] ?? path.join(os.tmpdir(), 'koda-probe', path.basename(root));
 const logFile = args.log;
@@ -38,27 +25,19 @@ function log(line) {
   logStream?.write(stamped + '\n');
 }
 
-const projects = [];
-if (args['workspace-json']) {
-  projects.push({ type: 'json', path: pathToFileURL(path.resolve(args['workspace-json'])).toString() });
-}
-
 const env = { ...process.env };
-delete env.IJ_LAUNCHER_DEBUG;
-if (args.region) env.INTELLIJ_REGION = args.region;
 if (args['java-home']) env.JAVA_HOME = args['java-home'];
-if (args['jvm-options']) env.IJ_JAVA_OPTIONS = args['jvm-options'];
+if (args['jvm-options']) env.JAVA_OPTS = args['jvm-options'];
 
 fs.mkdirSync(systemPath, { recursive: true });
-const [launcher, ...launchArgs] = serverCommand ?? [path.join(serverHome, 'bin', 'intellij-server'), '--stdio', '--system-path', systemPath];
+const defaultLauncher = path.join(repoRoot, 'server', 'kotlin-lsp', 'bin', process.platform === 'win32' ? 'kotlin-lsp.bat' : 'kotlin-lsp');
+const [launcher, ...launchArgs] = serverCommand ?? [defaultLauncher];
 log(`server: ${launcher} ${launchArgs.join(' ')}`);
 log(`root  : ${root}`);
 log(`system: ${systemPath}`);
-log(`projects: ${JSON.stringify(projects)}`);
 
 const server = spawn(launcher, launchArgs, { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'] });
 
-// Peak resident memory of the server process tree, sampled every second.
 let peakRssKb = 0;
 const rssTimer = setInterval(() => {
   try {
@@ -72,7 +51,7 @@ const rssTimer = setInterval(() => {
     const rss = rows.filter(([pid]) => tree.has(pid)).reduce((sum, [, , kb]) => sum + kb, 0);
     peakRssKb = Math.max(peakRssKb, rss);
   } catch {
-    // ps can fail while the process exits
+
   }
 }, 1000);
 rssTimer.unref();
@@ -88,7 +67,6 @@ server.on('exit', (code, signal) => {
   process.exit(code ?? 1);
 });
 
-// ---- JSON-RPC over stdio ----
 let nextId = 1;
 const pending = new Map();
 let buffer = Buffer.alloc(0);
@@ -128,10 +106,8 @@ function notify(method, params) {
   send({ method, params });
 }
 
-// Servers without pull diagnostics publish them instead; the latest set per document is kept here.
 const pushedDiagnostics = new Map();
 
-// ---- progress tracking ----
 const activeProgress = new Map();
 let lastActivity = Date.now();
 let sawProgress = false;
@@ -171,7 +147,6 @@ function onServerRequest(msg) {
   send({ id: msg.id, result });
 }
 
-// `--wait-ready`: start the probes once our server's `koda/status` says indexing finished.
 let markReady;
 const serverReady = new Promise((resolve) => (markReady = resolve));
 
@@ -204,11 +179,6 @@ function onNotification(msg) {
     case 'textDocument/publishDiagnostics':
       pushedDiagnostics.set(p.uri, { at: Date.now(), items: p.diagnostics ?? [] });
       break;
-    case 'intellij/importLog':
-      logStream?.write(`import: ${String(p.message ?? '').trimEnd()}\n`);
-      if (p.failed) log(`import FAILED: ${String(p.message ?? '').slice(0, 2000)}`);
-      lastActivity = Date.now();
-      break;
     default:
       log(`<- notification ${msg.method} ${JSON.stringify(p).slice(0, 500)}`);
   }
@@ -224,7 +194,6 @@ async function waitForIdle() {
   }
 }
 
-// ---- probes ----
 const versions = new Map();
 function openDocument(file) {
   const uri = pathToFileURL(file).toString();
@@ -236,7 +205,7 @@ function openDocument(file) {
   }
   return uri;
 }
-/** Sends one ranged edit, which every server accepts (some only support incremental sync). */
+
 function changeDocument(uri, range, text) {
   const version = versions.get(uri) + 1;
   versions.set(uri, version);
@@ -294,8 +263,7 @@ async function runProbe(probe) {
     switch (probe.kind) {
       case 'diagnostics': {
         let items;
-        // `"insert"` (at `"find"` + `"offset"`) checks the diagnostics of an edited file, without touching the disk;
-        // the edit is undone afterwards.
+
         let insertedRange;
         if (probe.insert) {
           const index = text.indexOf(probe.find) + (probe.offset ?? 0);
@@ -305,15 +273,14 @@ async function runProbe(probe) {
           changeDocument(uri, { start, end: start }, probe.insert);
           const deadline = Date.now() + 120_000;
           while (Date.now() < deadline && (pushedDiagnostics.get(uri)?.at ?? 0) <= before) await sleep(200);
-          // Then quiet for 3 s, so diagnostics of the edit have arrived.
-          while (Date.now() < deadline && Date.now() - pushedDiagnostics.get(uri).at < 3000) await sleep(200);
+          while (Date.now() < deadline && pushedDiagnostics.has(uri) && Date.now() - pushedDiagnostics.get(uri).at < 3000) await sleep(200);
           items = pushedDiagnostics.get(uri)?.items ?? [];
           changeDocument(uri, insertedRange, '');
         } else try {
           const report = await request('textDocument/diagnostic', { textDocument: { uri } });
           items = report?.items ?? [];
         } catch {
-          // Wait until the server has published diagnostics for this document and then gone quiet for 3 s.
+
           const deadline = Date.now() + 120_000;
           while (Date.now() < deadline) {
             const pushed = pushedDiagnostics.get(uri);
@@ -344,7 +311,7 @@ async function runProbe(probe) {
           insertedRange = { start, end: requestPosition };
           changeDocument(uri, { start, end: start }, probe.insert);
         }
-        // `"smart": true` asks for smart completion (Ctrl+Shift+Space) first.
+
         if (probe.smart) notify('koda/smartCompletion', {});
         const result = await request('textDocument/completion', { textDocument: { uri }, position: requestPosition });
         if (insertedRange) changeDocument(uri, insertedRange, '');
@@ -354,7 +321,7 @@ async function runProbe(probe) {
         const missing = expected.filter((e) => !labels.some((l) => l === e || l.startsWith(e + '(') || l.startsWith(e + ' ')));
         log(`${label}: ${items.length} items (${Date.now() - t0} ms)${expected.length ? `, missing: ${JSON.stringify(missing)}` : ''}`);
         log(`    first: ${labels.slice(0, 12).join(', ')}`);
-        // `"showInsert": true` prints what the expected items insert, e.g. `launch { $0 }`, and their import edits.
+
         if (probe.showInsert) {
           for (const item of items.filter((i) => expected.some((e) => i.label === e || i.label.startsWith(e + '(')))) {
             const imports = (item.additionalTextEdits ?? []).map((e) => e.newText.trim()).join('; ');
@@ -364,12 +331,9 @@ async function runProbe(probe) {
         }
         return { label, ok: missing.length === 0 };
       }
-      // Typing as in VS Code: `"type"` is typed one character at a time (`"interval"` ms apart, default 120) at
-      // `"find"` + `"offset"` after `"insert"` (e.g. a new line). Each keystroke sends what the editor sends: the change,
-      // then completion (the previous one cancelled), semantic tokens, inlay hints and code actions. Reports when the
-      // last completion arrived after the last keystroke, and whether it had `"expect"`.
+
       case 'typing': {
-        // `"after"`: seconds between opening the file and the first keystroke (people look before they type).
+
         if (probe.after) await sleep(probe.after * 1000);
         const index = text.indexOf(probe.find) + (probe.offset ?? 0);
         const start = positionAt(text, index);
@@ -383,8 +347,7 @@ async function runProbe(probe) {
             () => undefined,
           );
         };
-        // As VS Code's suggest widget: one request at a time; typing while it is pending sends nothing, and the answer
-        // is asked again for the current word only when the list was incomplete.
+
         const currentWord = () => /[A-Za-z0-9_]*$/.exec(typed)[0];
         let pending;
         let shown;
@@ -404,7 +367,7 @@ async function runProbe(probe) {
           typed += ch;
           lastKeyAt = Date.now();
           const cursor = positionAt(text.slice(0, index) + typed, index + typed.length);
-          // A new word (after `.` or a space) starts a new list.
+
           if (!pending && (!shown || shown.result?.isIncomplete || !/[A-Za-z0-9_]/.test(ch) || currentWord().length === 1)) ask();
           void timed('semanticTokens', 'textDocument/semanticTokens/full', { textDocument: { uri } });
           void timed('inlayHint', 'textDocument/inlayHint', { textDocument: { uri }, range: { start: { line: Math.max(0, cursor.line - 40), character: 0 }, end: { line: cursor.line + 40, character: 0 } } });
@@ -419,7 +382,7 @@ async function runProbe(probe) {
         const labels = items.map((i) => i.label);
         const expected = probe.expect ?? [];
         const missing = expected.filter((e) => !labels.some((l) => l === e || l.startsWith(e + '(') || l.startsWith(e + ' ')));
-        // Then, with the text unchanged, what highlighting and hints take.
+
         await Promise.all([
           timed('semanticTokens', 'textDocument/semanticTokens/full', { textDocument: { uri } }),
           timed('inlayHint', 'textDocument/inlayHint', { textDocument: { uri }, range: { start: { line: 0, character: 0 }, end: { line: 200, character: 0 } } }),
@@ -433,17 +396,6 @@ async function runProbe(probe) {
         await sleep(1000);
         return { label, ms: shownAfter, ok: missing.length === 0 };
       }
-      // Optimize Imports as on save: the import lines it removes, and whether the order changed.
-      // Formatting: how many lines Reformat Code changes, and the first few.
-      // `{ "kind": "wait", "seconds": 60 }` or `{ "kind": "wait", "ready": true }`: let the server work (index) first.
-      case 'wait': {
-        if (probe.ready) await serverReady;
-        else await new Promise((r) => setTimeout(r, (probe.seconds ?? 10) * 1000));
-        log(`${label}: waited`);
-        return { label, ok: true };
-      }
-      // Code actions at `"find"` + `"offset"` (after `"insert"`): their titles, and the text after applying the first
-      // one whose title starts with `"apply"`.
       case 'codeAction': {
         let original = text;
         let insertedRange;
@@ -471,7 +423,7 @@ async function runProbe(probe) {
         text = original;
         return { label, ok: !probe.apply || !!chosen };
       }
-      // Highlighting: how many semantic tokens of each type the file gets, and the first few.
+
       case 'semanticTokens': {
         const types = serverCapabilities?.semanticTokensProvider?.legend?.tokenTypes ?? [];
         const data = (await request('textDocument/semanticTokens/full', { textDocument: { uri } }))?.data ?? [];
@@ -488,7 +440,7 @@ async function runProbe(probe) {
         log(`    ${tokens.slice(0, probe.max ?? 20).map((t) => `${t.text}:${t.type}`).join(' ')}`);
         return { label, ok: tokens.length > 0 };
       }
-      // What the usages CodeLens does: references for every declaration in the file.
+
       case 'codeLens': {
         const symbols = (await request('textDocument/documentSymbol', { textDocument: { uri } })) ?? [];
         const flat = [];
@@ -505,7 +457,7 @@ async function runProbe(probe) {
       }
       case 'organizeImports':
       case 'format': {
-        // `"insert"` at `"find"` + `"offset"` first, e.g. an unused import or badly indented code (undone afterwards).
+
         let insertedRange;
         let original = text;
         if (probe.insert) {
@@ -544,7 +496,7 @@ async function runProbe(probe) {
         return { label, ok: missing.length === 0 && wrong.length === 0 };
       }
       case 'signatureHelp': {
-        // Cursor at the end of `"insert"` (at `"find"` + `"offset"`), like a completion probe.
+
         const index = text.indexOf(probe.find) + (probe.offset ?? 0);
         const start = positionAt(text, index);
         const end = positionAt(text.slice(0, index) + probe.insert, index + probe.insert.length);
@@ -561,7 +513,7 @@ async function runProbe(probe) {
         return { label, ok: signatures.length > 0 };
       }
       case 'inlayHints': {
-        // Every hint of the file, printed as `line: <word before the hint> <hint>`.
+
         const lines = text.split('\n');
         const end = { line: lines.length, character: 0 };
         const hints = (await request('textDocument/inlayHint', { textDocument: { uri }, range: { start: { line: 0, character: 0 }, end } })) ?? [];
@@ -589,7 +541,7 @@ async function runProbe(probe) {
         const result = await request('textDocument/definition', { textDocument: { uri }, position });
         const locations = Array.isArray(result) ? result : result ? [result] : [];
         log(`${label}: ${locations.map((l) => (l.uri ?? l.targetUri)).join(', ') || 'none'} (${Date.now() - t0} ms)`);
-        // The line each location points at, to check it lands on the declaration.
+
         for (const l of locations) {
           try {
             const target = fs.readFileSync(fileURLToPath(l.uri ?? l.targetUri), 'utf8').split('\n');
@@ -615,7 +567,6 @@ async function runProbe(probe) {
   }
 }
 
-// ---- main ----
 let serverCapabilities;
 (async () => {
   const rootUri = pathToFileURL(root).toString();
@@ -639,10 +590,8 @@ let serverCapabilities;
       },
     },
     initializationOptions: {
-      defaultSdk: args['default-sdk'],
-      buildTools: {},
-      projects,
-      disableRocksDBWriteAheadLog: false,
+      modulesFile: path.join(root, '.gradle', 'koda', 'modules.json'),
+      indexDir: systemPath,
       ...(args['init-options'] ? JSON.parse(args['init-options']) : {}),
     },
   });
@@ -672,7 +621,6 @@ let serverCapabilities;
   process.exit(1);
 });
 
-// ---- helpers ----
 function parseArgs(argv) {
   const out = {};
   for (let i = 0; i < argv.length; i++) {
@@ -689,11 +637,31 @@ function required(obj, key) {
   if (!obj[key]) throw new Error(`--${key} is required`);
   return obj[key];
 }
-function findServerHome() {
-  const extDir = path.join(os.homedir(), '.vscode', 'extensions');
-  const candidates = fs.readdirSync(extDir).filter((d) => d.startsWith('jetbrains.kotlin-server-')).sort();
-  if (candidates.length === 0) throw new Error('jetbrains.kotlin-server extension not found');
-  return path.join(extDir, candidates[candidates.length - 1], 'server');
+function splitCommand(cmd) {
+  const tokens = [];
+  let current = '';
+  let quote = null;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < cmd.length) current += cmd[++i];
+      else if (ch === quote) quote = null;
+      else current += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '\\' && i + 1 < cmd.length) {
+      current += cmd[++i];
+    } else if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = '';
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current.length > 0) tokens.push(current);
+  return tokens;
 }
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));

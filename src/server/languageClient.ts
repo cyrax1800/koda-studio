@@ -1,9 +1,9 @@
-// Runs our Kotlin language server (lsp/, shipped as server/kotlin-lsp) for one Android project.
 import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as vscode from 'vscode';
-import { CloseAction, ErrorAction, LanguageClient, State, type LanguageClientOptions, type ServerOptions } from 'vscode-languageclient/node.js';
+import { CloseAction, ErrorAction, LanguageClient, State, type LanguageClientOptions, type ServerOptions } from 'vscode-languageclient/node';
 
 import { readConfig } from '../config.ts';
 import { findJavaRuntime } from '../gradle/javaHome.ts';
@@ -11,57 +11,50 @@ import { log } from '../log.ts';
 
 export type ServerState = 'stopped' | 'starting' | 'running' | 'failed';
 
-/** What the server is busy with, from its `koda/status` notification. */
 export interface ServerProgress {
   state: 'loading' | 'indexing' | 'ready' | 'failed';
   indexed: number;
   toIndex: number;
-  /** A file whose errors are being worked out, if any. */
+
   analyzing?: string;
-  /** Why the project couldn't be loaded, when `state` is `failed`. */
+
   message?: string;
-  /**
-   * Set on `ready` after library jars were indexed (first open, new dependencies). Analysis done while they were being
-   * indexed can keep wrong library types, e.g. a false `observe { }` type mismatch, until the server restarts.
-   */
+
   restartRecommended?: boolean;
-  /** A module being set up for analysis (`app.features.feature_home.prodDebug`), the first time a file needs it. */
+
   preparing?: string;
-  /** Modules set up since the server started. */
+
   modulesPrepared?: number;
 }
 
 export class KotlinServer implements vscode.Disposable {
   private client: LanguageClient | undefined;
-  /** The server's JVM (the launcher `exec`s java), killed when a stop times out. */
   private serverProcess: ChildProcess | undefined;
-  private starting: Promise<void> | undefined;
+  private lifecycle: Promise<void> = Promise.resolve();
+  private disposed = false;
   private readonly stateEmitter = new vscode.EventEmitter<ServerState>();
   private readonly progressEmitter = new vscode.EventEmitter<ServerProgress>();
   private _progress: ServerProgress | undefined;
   private _state: ServerState = 'stopped';
-  /** Set while we stop the server on purpose, so the closed connection isn't reported as a crash. */
+
   private stopping = false;
   private crashes: number[] = [];
-  /** When the server was last restarted because indexing finished, so that it happens at most once in a while. */
+
   private lastIndexRestart = 0;
   private readonly outputChannel = vscode.window.createOutputChannel('Kotlin Language Server', { log: true });
 
   readonly onDidChangeState = this.stateEmitter.event;
   readonly onDidChangeProgress = this.progressEmitter.event;
 
-  /** Requests the user is waiting for (completion, go to definition) that take a while, for the status bar. */
   private readonly waiting = new Map<number, string>();
   private nextWait = 0;
   private readonly waitingEmitter = new vscode.EventEmitter<void>();
   readonly onDidChangeWaiting = this.waitingEmitter.event;
 
-  /** What the user is waiting for, e.g. "completing…", if a request has taken more than a moment. */
   get waitingFor(): string | undefined {
     return [...this.waiting.values()].at(-1);
   }
 
-  /** Shows [label] in the status bar while [result] is pending, once it has taken 300 ms. */
   private track<T>(label: string, result: vscode.ProviderResult<T>): vscode.ProviderResult<T> {
     if (!result || typeof (result as Thenable<T>).then !== 'function') return result;
     const id = this.nextWait++;
@@ -80,7 +73,6 @@ export class KotlinServer implements vscode.Disposable {
     return this._progress;
   }
 
-  /** The server's own log. */
   showOutput(): void {
     this.outputChannel.show(true);
   }
@@ -88,10 +80,7 @@ export class KotlinServer implements vscode.Disposable {
   private readonly context: vscode.ExtensionContext;
   private readonly folder: vscode.WorkspaceFolder;
   private readonly modulesFile: string;
-  /**
-   * Kotlin and Java files created, changed or deleted outside the editor (git checkout, KSP output, the explorer); the
-   * server re-reads them. One watcher serves every server restart.
-   */
+
   private readonly sourceWatcher: vscode.FileSystemWatcher;
 
   constructor(context: vscode.ExtensionContext, folder: vscode.WorkspaceFolder, modulesFile: string) {
@@ -101,7 +90,6 @@ export class KotlinServer implements vscode.Disposable {
     this.sourceWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, '**/*.{kt,java}'));
   }
 
-  /** Makes the next completion list only suggestions of the expected type (smart completion). */
   async requestSmartCompletion(): Promise<void> {
     if (this.client?.isRunning()) await this.client.sendNotification('koda/smartCompletion');
   }
@@ -110,36 +98,51 @@ export class KotlinServer implements vscode.Disposable {
     return this._state;
   }
 
-  /** Index and caches live in VS Code's storage for this workspace, not in the project. */
   get indexDir(): string {
-    const base = this.context.storageUri ?? this.context.globalStorageUri;
-    return path.join(base.fsPath, 'kotlin-index');
+    if (this.context.storageUri) return path.join(this.context.storageUri.fsPath, 'kotlin-index');
+    const hash = createHash('sha256').update(this.folder.uri.fsPath).digest('hex').slice(0, 16);
+    return path.join(this.context.globalStorageUri.fsPath, 'kotlin-index', hash);
   }
 
-  /** Starts the server unless it is running. Does nothing until the first sync has written modules.json. */
+  private enqueue<T>(op: () => Promise<T>): Promise<T> {
+    const next = this.lifecycle.then(op, op);
+    this.lifecycle = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   start(): Promise<void> {
-    if (this.client?.isRunning()) return Promise.resolve();
-    if (!fs.existsSync(this.modulesFile)) return Promise.resolve();
-    this.starting ??= this.doStart().finally(() => (this.starting = undefined));
-    return this.starting;
+    return this.enqueue(() => this.startUnlocked());
   }
 
-  /** The server reads modules.json once at startup, so a new project model needs a restart. */
-  async restart(): Promise<void> {
-    await this.stop();
-    await this.start();
+  restart(): Promise<void> {
+    return this.enqueue(async () => {
+      await this.stopUnlocked();
+      await this.startUnlocked();
+    });
   }
 
-  /** Deletes the index, then restarts so the server indexes everything again. */
-  async rebuildIndex(): Promise<void> {
-    await this.stop();
-    fs.rmSync(this.indexDir, { recursive: true, force: true });
-    log().info(`Deleted the Kotlin index at ${this.indexDir}`);
-    await this.start();
+  rebuildIndex(): Promise<void> {
+    return this.enqueue(async () => {
+      await this.stopUnlocked();
+      fs.rmSync(this.indexDir, { recursive: true, force: true });
+      log().info(`Deleted the Kotlin index at ${this.indexDir}`);
+      await this.startUnlocked();
+    });
   }
 
-  async stop(): Promise<void> {
-    await this.starting?.catch(() => undefined);
+  stop(): Promise<void> {
+    return this.enqueue(() => this.stopUnlocked());
+  }
+
+  private async startUnlocked(): Promise<void> {
+    if (this.disposed || this.client?.isRunning() || !fs.existsSync(this.modulesFile)) return;
+    await this.doStart();
+  }
+
+  private async stopUnlocked(): Promise<void> {
     const client = this.client;
     this.client = undefined;
     if (client && client.state !== State.Stopped) {
@@ -154,7 +157,6 @@ export class KotlinServer implements vscode.Disposable {
     }
     const server = this.serverProcess;
     this.serverProcess = undefined;
-    // Killing it while it closes the index can damage the index, so it gets a moment to exit on its own.
     if (server && !(await exited(server, 5_000))) {
       log().warn(`The Kotlin server (pid ${server.pid}) didn't exit; killing it.`);
       server.kill('SIGKILL');
@@ -167,19 +169,28 @@ export class KotlinServer implements vscode.Disposable {
     this.setState('starting');
     try {
       const config = readConfig(this.folder.uri);
-      const java = await findJavaRuntime(config.server.javaHome, this.folder.uri.fsPath, 'kodaStudio.server.javaHome');
+      const java = await findJavaRuntime(config.server.javaHome, this.folder.uri.fsPath, 'kodaStudio.server.javaHome', 21);
       const launcher = path.join(this.context.extensionPath, 'server', 'kotlin-lsp', 'bin', process.platform === 'win32' ? 'kotlin-lsp.bat' : 'kotlin-lsp');
       if (!fs.existsSync(launcher)) throw new Error(`Kotlin server not found at ${launcher}. Run "npm run build:lsp".`);
       if (process.platform !== 'win32') ensureExecutable(launcher);
+      const nativeProxy = path.join(this.context.extensionPath, 'server', process.platform === 'win32' ? 'koda-lsp.exe' : 'koda-lsp');
+      const useProxy = process.platform !== 'win32' && fs.existsSync(nativeProxy);
+      if (useProxy) ensureExecutable(nativeProxy);
       fs.mkdirSync(this.indexDir, { recursive: true });
-      log().info(`Starting the Kotlin server with Java ${java.version} (${java.source}), ${config.server.jvmArgs.join(' ')}`);
+      const jvmArgs = [...config.server.jvmArgs];
+      if (java.version >= 24 && !jvmArgs.some((a) => a.startsWith('--sun-misc-unsafe-memory-access='))) {
+        jvmArgs.push('--sun-misc-unsafe-memory-access=allow');
+      }
+      log().info(
+        `Starting the Kotlin server${useProxy ? ' via native C++ proxy' : ''} with Java ${java.version} (${java.source}), ${jvmArgs.join(' ')}`,
+      );
 
-      // Spawned here rather than by the client, which kept no handle on it: a server that didn't answer `shutdown`
-      // within the timeout stayed alive with its 3 GB heap, orphaned once the window reloaded.
       const serverOptions: ServerOptions = async () => {
-        const child = spawn(launcher, [], {
+        const command = useProxy ? nativeProxy : launcher;
+        const args = useProxy ? ['--proxy', '--root', this.folder.uri.fsPath, '--server-cmd', launcher] : [];
+        const child = spawn(command, args, {
           cwd: this.folder.uri.fsPath,
-          env: { ...process.env, JAVA_HOME: java.home, JAVA_OPTS: config.server.jvmArgs.join(' ') },
+          env: { ...process.env, JAVA_HOME: java.home, JAVA_OPTS: jvmArgs.join(' ') },
         });
         this.serverProcess = child;
         return child;
@@ -187,9 +198,8 @@ export class KotlinServer implements vscode.Disposable {
       const clientOptions: LanguageClientOptions = {
         documentSelector: [
           { scheme: 'file', language: 'kotlin' },
-          // Library sources the server opened for go to definition (`AppCompatActivity.java`): navigation inside them.
-          // Only that folder, so the server stays out of a Java project's own files.
-          { scheme: 'file', language: 'java', pattern: `${this.indexDir.replace(/\\/g, '/')}/decompiled/**/*.java` },
+
+          { scheme: 'file', language: 'java', pattern: `${escapeGlob(this.indexDir)}/decompiled/**/*.java` },
         ],
         workspaceFolder: this.folder,
         outputChannel: this.outputChannel,
@@ -209,7 +219,7 @@ export class KotlinServer implements vscode.Disposable {
             this.track('finding implementations…', next(document, position, token)),
           provideHover: (document, position, token, next) => this.track('loading the documentation…', next(document, position, token)),
         },
-        // The server matches files by plain paths, so URIs must not be percent-encoded.
+
         uriConverters: {
           code2Protocol: (uri) => uri.toString(true),
           protocol2Code: (value) => vscode.Uri.parse(value),
@@ -218,7 +228,7 @@ export class KotlinServer implements vscode.Disposable {
           error: () => ({ action: ErrorAction.Continue }),
           closed: () => {
             if (this.stopping) return { action: CloseAction.DoNotRestart, handled: true };
-            // Restart after a crash, but not in a loop: at most 3 times in 3 minutes.
+
             const now = Date.now();
             this.crashes = [...this.crashes.filter((t) => now - t < 180_000), now];
             log().warn('The Kotlin server stopped unexpectedly; see the "Kotlin Language Server" output.');
@@ -254,11 +264,13 @@ export class KotlinServer implements vscode.Disposable {
 
   private setState(state: ServerState): void {
     this._state = state;
-    this.stateEmitter.fire(state);
+    if (!this.disposed) this.stateEmitter.fire(state);
   }
 
-  dispose(): void {
-    void this.stop();
+  async dispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    await this.stop();
     this.stateEmitter.dispose();
     this.progressEmitter.dispose();
     this.waitingEmitter.dispose();
@@ -267,7 +279,10 @@ export class KotlinServer implements vscode.Disposable {
   }
 }
 
-/** VSIX installs don't always keep the executable bit of the start script. */
+function escapeGlob(value: string): string {
+  return value.replace(/\\/g, '/').replace(/[*?{}[\]()!]/g, (ch) => (ch === ']' ? '[\\]]' : `[${ch}]`));
+}
+
 function ensureExecutable(file: string): void {
   try {
     const mode = fs.statSync(file).mode;
@@ -277,7 +292,6 @@ function ensureExecutable(file: string): void {
   }
 }
 
-/** Whether the process has exited, or does within [timeoutMs]. */
 function exited(child: ChildProcess, timeoutMs: number): Promise<boolean> {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
   return new Promise((resolve) => {

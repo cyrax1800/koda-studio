@@ -1,14 +1,3 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- * Modified 2026 by Koda Studio contributors.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.actions.autocomplete
 
 import org.jetbrains.kotlin.psi.KtDotQualifiedExpression
@@ -37,15 +26,6 @@ import org.kotlinlsp.index.Index
 import org.kotlinlsp.index.db.Declaration
 import org.kotlinlsp.index.queries.getCompletions
 
-/**
- * Completion after `receiver.`:
- * - the members of the receiver's type, including inherited ones, generic members with the receiver's type
- *   arguments, and Java getters as properties;
- * - static members and the companion when the receiver is a class or Java type name;
- * - extension functions and properties in scope (imports, default imports such as `let`, `apply`, `map`, the file's
- *   package) whose receiver accepts the receiver's type;
- * - extension functions and properties from the index that aren't imported yet, with an edit adding the import.
- */
 @OptIn(KaExperimentalApi::class)
 fun autoCompletionDotExpression(
     ktFile: KtFile,
@@ -60,37 +40,53 @@ fun autoCompletionDotExpression(
     val matches = { name: Name -> name.asString().startsWith(prefix, ignoreCase = true) }
     val (receiverNames, members) = analyze(completingElement) {
         val receiver = completingElement.receiverExpression
-        // `PokedexScreen.` or `a.b.PokedexScreen.`: the receiver may name a class rather than a value.
+
         val receiverName = when (receiver) {
             is KtNameReferenceExpression -> receiver
             is KtDotQualifiedExpression -> receiver.selectorExpression as? KtNameReferenceExpression
             else -> null
         }
         val resolved = receiverName?.mainReference?.resolveToSymbol()
-        // `Log.` before `android.util.Log` is imported: the static members of the classes of that name, each with an
-        // edit adding the class's import, as Android Studio offers them.
-        if (resolved == null && receiver is KtNameReferenceExpression && receiver.getReferencedName().first().isUpperCase()) {
-            val items = unimportedClassMembers(ktFile, receiver.getReferencedName(), index, matches)
-            if (items.isNotEmpty()) return@analyze emptySet<String>() to items
+
+        if (resolved == null) {
+            val chain = qualifiedUpperChain(receiver)
+            if (chain != null) {
+                val items = unimportedClassMembers(ktFile, chain, index, matches)
+                if (items.isNotEmpty()) return@analyze emptySet<String>() to items
+            }
         }
         val classSymbol = resolved as? KaClassSymbol
-        // A class or interface name has no instance members (`equals`, `let`, …); only an object's name is a value.
-        // Its companion's members are added below, and extensions apply to the companion as a value.
-        val namesType = classSymbol != null && classSymbol.classKind != KaClassKind.OBJECT
-        val type = if (namesType) (classSymbol as? KaNamedClassSymbol)?.companionObject?.defaultType else receiver.expressionType
+
+        val isObjectOrCompanion = classSymbol?.classKind == KaClassKind.OBJECT ||
+            classSymbol?.classKind == KaClassKind.COMPANION_OBJECT
+        val namesType = classSymbol != null && !isObjectOrCompanion
+        val type = when {
+            namesType -> (classSymbol as? KaNamedClassSymbol)?.companionObject?.defaultType
+            isObjectOrCompanion -> receiver.expressionType ?: classSymbol?.defaultType
+            else -> receiver.expressionType
+        }
         val items = LinkedHashMap<String, CompletionItem>()
         val add = { item: CompletionItem? -> if (item != null) items.putIfAbsent(item.label + (item.labelDetails?.detail ?: ""), item) }
-        // `foo(Color.|)`: members of the expected type sort first.
+
         expectation = expectationAt(completingElement, offset)
         if (type != null) {
             type.scope?.getCallableSignatures(matches)?.forEach { add(callableItem(it, expectation)) }
             type.syntheticJavaPropertiesScope?.getCallableSignatures(matches)?.forEach { add(callableItem(it, expectation)) }
         }
         if (classSymbol != null) {
-            // Nested classes and objects first: `PokedexScreen.Home`, `Outer.Builder`.
-            classSymbol.staticMemberScope.classifiers(matches).filter { isVisibleNested(it) }.forEach { add(classifierItem(it)?.apply { sortText = "0$label" }.let { item -> rank(item, (it as? KaClassSymbol)?.takeIf { s -> s.classKind == KaClassKind.OBJECT }?.defaultType, expectation) }) }
-            classSymbol.staticMemberScope.callables(matches).forEach { add(callableItem(it.asSignature(), expectation)) }
-            (classSymbol as? KaNamedClassSymbol)?.companionObject?.let { companion ->
+            val ownerForNested = if (classSymbol.classKind == KaClassKind.COMPANION_OBJECT) {
+                classSymbol.containingDeclaration as? KaClassSymbol ?: classSymbol
+            } else {
+                classSymbol
+            }
+            ownerForNested.staticMemberScope.classifiers(matches).filter { isVisibleNested(it) }.forEach {
+                add(
+                    classifierItem(it)?.apply { sortText = "0$label" }
+                        .let { item -> rank(item, (it as? KaClassSymbol)?.takeIf { s -> s.classKind == KaClassKind.OBJECT }?.defaultType, expectation) }
+                )
+            }
+            ownerForNested.staticMemberScope.callables(matches).forEach { add(callableItem(it.asSignature(), expectation)) }
+            (ownerForNested as? KaNamedClassSymbol)?.companionObject?.let { companion ->
                 companion.memberScope.callables(matches).forEach { add(callableItem(it.asSignature(), expectation)) }
             }
         }
@@ -98,9 +94,7 @@ fun autoCompletionDotExpression(
             val receiverClasses = ReceiverClasses(this, type)
             for (scopeWithKind in ktFile.scopeContext(completingElement).scopes) {
                 if (scopeWithKind.kind is KaScopeKind.TypeScope) continue
-                // Right after the dot, the default imports' thousands of extensions (kotlin.collections, kotlin.text, …)
-                // took most of a second to load on a large project. Only the commonly used ones are offered from them;
-                // the list is marked incomplete, and the first letter typed brings the full, filtered list.
+
                 val defaultImport = scopeWithKind.kind is KaScopeKind.DefaultSimpleImportingScope ||
                     scopeWithKind.kind is KaScopeKind.DefaultStarImportingScope
                 if (prefix.isEmpty() && defaultImport) {
@@ -120,15 +114,14 @@ fun autoCompletionDotExpression(
         }
         (type?.let { receiverClassNames(it) } ?: emptySet()) to items.values.toList()
     }
-    // Smart completion (Ctrl+Shift+Space): only members that fit the expected type, when there is one.
+
     val fitting = expectation
     if (smart && fitting != null) return members.filter { it in fitting.matched }.asSequence()
     if (prefix.isEmpty() || receiverNames.isEmpty()) return members.asSequence()
 
-    // Extensions that aren't imported: the index only knows the receiver's short type name, e.g. "Flow<T>".
     val known = members.mapTo(HashSet()) { it.label }
     val imports = ImportInserter(ktFile)
-    val external = index.getCompletions(prefix)
+    val external = indexPrefixCandidates(index, prefix)
         .filter { it.name !in known && it.extensionReceiver?.let(::shortTypeName) in receiverNames }
         .distinctBy { declarationFqName(it) + overloadKey(it) }
         .mapNotNull { decl ->
@@ -156,12 +149,36 @@ fun autoCompletionDotExpression(
     return members.asSequence() + external
 }
 
-/**
- * Static members (Java statics, an object's or a companion's members) of the not-yet-imported classes named [name],
- * found through the index. Classes from `android.*` and AndroidX come first, as the usual meaning of `Log`, `View`, `Intent`.
- */
-private fun KaSession.unimportedClassMembers(ktFile: KtFile, name: String, index: Index, matches: (Name) -> Boolean): List<CompletionItem> {
-    val classes = runCatching { index.getCompletions(name).filter { it.name == name }.take(50).toList() }.getOrDefault(emptyList())
+private fun qualifiedUpperChain(expr: org.jetbrains.kotlin.psi.KtExpression): List<String>? {
+    val parts = mutableListOf<String>()
+    var cur: org.jetbrains.kotlin.psi.KtExpression? = expr
+    while (cur != null) {
+        when (cur) {
+            is KtNameReferenceExpression -> {
+                parts += cur.getReferencedName()
+                cur = null
+            }
+            is KtDotQualifiedExpression -> {
+                val sel = cur.selectorExpression as? KtNameReferenceExpression ?: return null
+                parts += sel.getReferencedName()
+                cur = cur.receiverExpression
+            }
+            else -> return null
+        }
+    }
+    if (parts.isEmpty()) return null
+    parts.reverse()
+    return if (parts.first().firstOrNull()?.isUpperCase() == true) parts else null
+}
+
+private fun KaSession.unimportedClassMembers(
+    ktFile: KtFile,
+    chain: List<String>,
+    index: Index,
+    matches: (Name) -> Boolean,
+): List<CompletionItem> {
+    val topName = chain.first()
+    val classes = runCatching { index.getCompletions(topName).filter { it.name == topName }.take(50).toList() }.getOrDefault(emptyList())
         .filterIsInstance<Declaration.Class>()
         .filter { it.isTopLevel && !it.isPrivate }
         .map { it.fqName }
@@ -170,11 +187,22 @@ private fun KaSession.unimportedClassMembers(ktFile: KtFile, name: String, index
         .sortedWith(compareBy({ importPreference(it) }, { it.length }, { it }))
     val imports = ImportInserter(ktFile)
     val items = LinkedHashMap<String, CompletionItem>()
+    val nestedRelative = chain.joinToString(".")
     for (fqName in classes) {
-        val symbol = findClass(ClassId.topLevel(FqName(fqName))) as? KaNamedClassSymbol ?: continue
+        val pkg = FqName(fqName.substringBeforeLast('.', ""))
+        val targetId = if (chain.size == 1) ClassId.topLevel(FqName(fqName)) else ClassId(pkg, FqName(nestedRelative), false)
+        val symbol = findClass(targetId) as? KaNamedClassSymbol ?: continue
         val edit = imports.editFor(fqName)
+        val nested = symbol.staticMemberScope.classifiers(matches).filter { isVisibleNested(it) }
+        for (classifier in nested) {
+            val item = classifierItem(classifier) ?: continue
+            item.labelDetails = (item.labelDetails ?: CompletionItemLabelDetails()).apply { description = fqName }
+            item.additionalTextEdits = listOfNotNull(edit)
+            item.sortText = "0${item.label}"
+            items.putIfAbsent(fqName + item.label, item)
+        }
         val callables = when (symbol.classKind) {
-            KaClassKind.OBJECT -> symbol.memberScope.callables(matches)
+            KaClassKind.OBJECT, KaClassKind.COMPANION_OBJECT -> symbol.memberScope.callables(matches)
             else -> symbol.staticMemberScope.callables(matches) + symbol.companionObject?.memberScope?.callables(matches).orEmpty()
         }
         for (callable in callables) {
@@ -188,10 +216,6 @@ private fun KaSession.unimportedClassMembers(ktFile: KtFile, name: String, index
     return items.values.take(MAX_COMPLETION_ITEMS)
 }
 
-/**
- * Extensions offered right after a dot from the default imports, before anything is typed: the scope functions and
- * the most used collection, text and nullability helpers. Each is still checked against the receiver's type.
- */
 private val COMMON_EXTENSIONS = listOf(
     "let", "also", "apply", "run", "takeIf", "takeUnless", "to", "runCatching",
     "map", "mapNotNull", "filter", "filterNot", "filterIsInstance", "forEach", "forEachIndexed", "first", "firstOrNull",

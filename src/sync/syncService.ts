@@ -28,12 +28,11 @@ export class SyncService implements vscode.Disposable {
   private _missingLibraries = 0;
   private model: ProjectModel | undefined;
   private _state: SyncState = { kind: 'idle' };
-  /** Gradle and Kotlin daemons our syncs started, stopped when the window closes. Kept across reloads. */
+  private disposed = false;
   private readonly startedDaemons: Set<number>;
 
-  /** Fires on every state change. */
   readonly onDidChangeState = this.stateEmitter.event;
-  /** Fires after a sync or refresh, with whether modules.json changed. */
+
   readonly onDidSync = this.syncedEmitter.event;
 
   constructor(context: vscode.ExtensionContext, folder: vscode.WorkspaceFolder) {
@@ -51,29 +50,17 @@ export class SyncService implements vscode.Disposable {
   }
 
   get dataDir(): string {
-    const dir = path.join(this.root, '.gradle', 'koda');
-    // Synced before the rename to Koda Studio: keep that sync instead of asking for a new one.
-    const legacy = path.join(this.root, '.gradle', 'android-bridge');
-    if (!fs.existsSync(dir) && fs.existsSync(legacy)) {
-      try {
-        fs.renameSync(legacy, dir);
-      } catch {
-        // Another window may have moved it already.
-      }
-    }
-    return dir;
+    return path.join(this.root, '.gradle', 'koda');
   }
 
   get modelFile(): string {
     return path.join(this.dataDir, 'model.json');
   }
 
-  /** The module graph our Kotlin server reads. */
   get modulesFile(): string {
     return path.join(this.dataDir, 'modules.json');
   }
 
-  /** Libraries of the last converted model whose jars are gone from the Gradle cache: the model needs a sync. */
   get missingLibraries(): number {
     return this._missingLibraries;
   }
@@ -82,7 +69,6 @@ export class SyncService implements vscode.Disposable {
     return this.current !== undefined;
   }
 
-  /** The last synced model, read from disk after a window reload. */
   lastModel(): ProjectModel | undefined {
     if (!this.model && fs.existsSync(this.modelFile)) {
       try {
@@ -94,7 +80,6 @@ export class SyncService implements vscode.Disposable {
     return this.model;
   }
 
-  /** Runs a Gradle sync unless one is already running. Resolves to whether it succeeded. */
   sync(options: { generate?: GenerateSources; reason: string }): Promise<boolean> {
     if (this.current) return this.current;
     const run = this.runSync(options).finally(() => {
@@ -109,12 +94,15 @@ export class SyncService implements vscode.Disposable {
     this.abort?.abort();
   }
 
-  /** Re-converts the last model without Gradle, e.g. after a build created new generated folders. */
+  async waitForIdle(): Promise<void> {
+    await this.current?.catch(() => undefined);
+  }
+
   refreshFromModel(reason: string): void {
     if (this.running) return;
     const model = this.lastModel();
     if (!model) return;
-    if (this.writeModulesJson(model)) {
+    if (this.writeModulesJson(model) && this._missingLibraries === 0) {
       log().info(`Updated modules.json (${reason})`);
       this.syncedEmitter.fire({ modulesChanged: true });
     }
@@ -123,8 +111,8 @@ export class SyncService implements vscode.Disposable {
   private async runSync(options: { generate?: GenerateSources; reason: string }): Promise<boolean> {
     const config = readConfig(this.folder.uri);
     const generate = options.generate ?? config.generateSources;
-    // The first sync is followed by indexing everything, which needs the memory the daemon holds.
     const firstSync = !this.lastModel();
+    const previousState = this._state;
     const stopDaemon = config.stopGradleDaemon === 'always' || (config.stopGradleDaemon === 'afterFirstSync' && firstSync);
     this.abort = new AbortController();
     const signal = this.abort.signal;
@@ -139,7 +127,7 @@ export class SyncService implements vscode.Disposable {
     return vscode.window.withProgress<boolean>(
       { location: vscode.ProgressLocation.Notification, title: 'Koda: syncing', cancellable: true },
       async (progress, token) => {
-        token.onCancellationRequested(() => this.abort?.abort());
+        const cancelSub = token.onCancellationRequested(() => this.abort?.abort());
         const report = (message: string) => {
           progress.report({ message });
           this.setState({ kind: 'syncing', message });
@@ -188,7 +176,18 @@ export class SyncService implements vscode.Disposable {
         } catch (e) {
           if (e instanceof SyncCancelled) {
             log().info('Sync cancelled');
-            this.setState(this.model ? { kind: 'synced', variant: appVariant(this.model), problems: 0, at: Date.now() } : { kind: 'idle' });
+            if (previousState.kind === 'synced') {
+              this.setState(previousState);
+            } else if (this.model) {
+              this.setState({
+                kind: 'synced',
+                variant: appVariant(this.model),
+                problems: collectProblems(this.model).length,
+                at: this.modelMtime(),
+              });
+            } else {
+              this.setState({ kind: 'idle' });
+            }
             return false;
           }
           const message = e instanceof Error ? e.message : String(e);
@@ -196,6 +195,8 @@ export class SyncService implements vscode.Disposable {
           this.setState({ kind: 'failed', message });
           void showProblems(`Android sync failed: ${firstLine(message)}`);
           return false;
+        } finally {
+          cancelSub.dispose();
         }
       },
     ).then((ok) => {
@@ -204,16 +205,22 @@ export class SyncService implements vscode.Disposable {
     });
   }
 
-  /** Stops the daemons our syncs started (window closing, project closed). */
-  stopStartedDaemons(): void {
+  private modelMtime(): number {
+    try {
+      return fs.statSync(this.modelFile).mtimeMs;
+    } catch {
+      return Date.now();
+    }
+  }
+
+  async stopStartedDaemons(): Promise<void> {
     if (this.startedDaemons.size === 0) return;
     const stopped = stopDaemons(this.startedDaemons);
     if (stopped.length > 0) log().info(`Stopped ${stopped.length} JVM daemon(s) started by Koda syncs: ${stopped.join(', ')}`);
     this.startedDaemons.clear();
-    void this.context.workspaceState.update(DAEMONS_KEY, []);
+    await this.context.workspaceState.update(DAEMONS_KEY, []);
   }
 
-  /** Deletes the synced model, so the next sync is a first one (Clear Caches). */
   clearData(): void {
     this.model = undefined;
     this.lastWrittenHash = undefined;
@@ -221,7 +228,6 @@ export class SyncService implements vscode.Disposable {
     this.setState({ kind: 'idle' });
   }
 
-  /** Writes modules.json when its content changed. Returns true if it did. */
   private writeModulesJson(model: ProjectModel): boolean {
     const config = readConfig(this.folder.uri);
     const { modules, warnings, missingLibraries } = toModulesJson(model, {
@@ -246,14 +252,20 @@ export class SyncService implements vscode.Disposable {
 
   private setState(state: SyncState): void {
     this._state = state;
-    this.stateEmitter.fire(state);
+    if (!this.disposed) this.stateEmitter.fire(state);
   }
 
-  dispose(): void {
+  async shutdown(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
     this.abort?.abort();
-    if (readConfig(this.folder.uri).stopDaemonsOnClose) this.stopStartedDaemons();
+    if (readConfig(this.folder.uri).stopDaemonsOnClose) await this.stopStartedDaemons();
     this.stateEmitter.dispose();
     this.syncedEmitter.dispose();
+  }
+
+  dispose(): Promise<void> {
+    return this.shutdown();
   }
 }
 
@@ -263,7 +275,6 @@ function collectProblems(model: ProjectModel): SyncProblem[] {
   return [...model.problems, ...model.projects.flatMap((p) => p.extras?.problems ?? [])];
 }
 
-/** The variant of the first application module, shown in the status bar. */
 export function appVariant(model: ProjectModel): string | undefined {
   const apps = model.projects.filter((p) => p.android?.projectType === 'APPLICATION');
   return (apps[0] ?? model.projects.find((p) => p.android))?.android?.selectedVariant;

@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Koda Studio contributors
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.actions
 
 import com.intellij.openapi.project.Project
@@ -49,14 +39,6 @@ import org.kotlinlsp.index.Index
 import org.kotlinlsp.index.queries.sourcesForPackage
 import java.io.File
 
-/**
- * Go to definition inside a library's Kotlin source that go to definition opened (`ComponentActivity.kt`, under the
- * index's `decompiled/` folder). Library sources aren't analysed as modules, so references are found by name, as far as
- * that is reliable: a parameter or local in scope, a declaration of that name in the same file (the closest enclosing
- * class first), else a class or top-level function by the file's imports, its own package, or Kotlin's default imports,
- * looked up from [useSiteModule] (a module that sees the libraries) and opened through the library's sources or
- * decompiled class. A qualified name (`Arrangement.Horizontal`, `Arrangement.Start`) is looked up in its qualifier's class.
- */
 fun kotlinSourceDefinition(project: Project, uri: String, position: Position, index: Index, useSiteModule: KaModule?): List<Location>? {
     val file = File(uri.uriToPath()).takeIf { it.isFile } ?: return null
     val text = file.readText()
@@ -72,7 +54,6 @@ fun kotlinSourceDefinition(project: Project, uri: String, position: Position, in
     val javaFacade = JavaPsiFacade.getInstance(project)
     val everywhere = GlobalSearchScope.allScope(project)
 
-    // `Arrangement.Horizontal`, `Arrangement.Start`, `Alignment.Top`: the member of the qualifier's class.
     val qualifiers = qualifiersOf(reference)
     if (qualifiers != null) {
         val owner = (listOf(qualifiers.joinToString(".")) + candidateNames(ktFile, qualifiers.first()).map { fqName ->
@@ -80,8 +61,7 @@ fun kotlinSourceDefinition(project: Project, uri: String, position: Position, in
         }).firstNotNullOfOrNull { javaFacade.findClass(it, everywhere) }
         val member = owner?.let { memberNamed(it, name) ?: it.findInnerClassByName("Companion", false)?.let { companion -> memberNamed(companion, name) } }
         if (member != null) return listOfNotNull(locationOf(member, index))
-        // `RowScopeInstance.content()` calls the `content` parameter with a receiver; else a class of this file, or a
-        // value whose type isn't known without analysis.
+
         (localDeclaration(reference, name) ?: sameFileDeclaration(ktFile, reference, name))?.let { return inThisFile(it) }
         return owner?.let { listOfNotNull(locationOf(it, index)) }
     }
@@ -91,9 +71,6 @@ fun kotlinSourceDefinition(project: Project, uri: String, position: Position, in
     val module = useSiteModule ?: return null
     val candidates = candidateNames(ktFile, name)
 
-    // Classes through the Java class finder: it gives the class file's PSI, which the source lookup takes (the Analysis
-    // API's symbols of compiled classes have none, nor do its top-level functions, so `Layout` and `remember` are looked
-    // up in the package's sources).
     val targets: List<PsiElement> = candidates.firstNotNullOfOrNull { fqName -> javaFacade.findClass(fqName.asString(), everywhere) }
         ?.let { listOf(it) }
         ?: candidates.firstNotNullOfOrNull { fqName -> topLevelInSources(project, index, fqName).takeIf { it.isNotEmpty() } }
@@ -107,7 +84,6 @@ fun kotlinSourceDefinition(project: Project, uri: String, position: Position, in
     return targets.mapNotNull { locationOf(it, index) }.distinctBy { it.uri + it.range.start }
 }
 
-/** Where [name] may be declared, in lookup order: an explicit import, this package, star imports, default imports. */
 private fun candidateNames(ktFile: KtFile, name: String): List<FqName> = buildList {
     ktFile.importDirectives.filter { !it.isAllUnder && (it.aliasName ?: it.importedName?.asString()) == name }
         .mapNotNullTo(this) { it.importedFqName }
@@ -122,14 +98,12 @@ private fun locationOf(target: PsiElement, index: Index): Location? =
         Location(source.url.normalizeUri(), Range(start, start))
     }
 
-/** A nested class, field (a Kotlin `val` compiles to one) or method of a compiled class, by its Kotlin name. */
 private fun memberNamed(owner: PsiClass, name: String): PsiElement? =
     owner.findInnerClassByName(name, false)
         ?: owner.findFieldByName(name, false)
         ?: owner.findMethodsByName(name, false).firstOrNull()
         ?: owner.findMethodsByName("get" + name.replaceFirstChar { it.uppercase() }, false).firstOrNull()
 
-/** Top-level functions and properties named [fqName] in its package's library sources (`-sources.jar`). */
 private fun topLevelInSources(project: Project, index: Index, fqName: FqName): List<KtNamedDeclaration> {
     val name = fqName.shortName().asString()
     val manager = PsiManager.getInstance(project)
@@ -138,17 +112,12 @@ private fun topLevelInSources(project: Project, index: Index, fqName: FqName): L
         .flatMap { file -> file.declarations.filterIsInstance<KtNamedDeclaration>().filter { (it is KtNamedFunction || it is KtProperty) && it.name == name } }
 }
 
-/** [declaration] (in a library's sources jar) in the copy of its file that the editor opens. */
 private fun sourcesJarLocation(declaration: KtNamedDeclaration, index: Index): Location {
     val file = cacheSourcesJarFile(declaration.containingFile, index)
     val start = positionIn(declaration.containingFile.text, declaration.nameIdentifier?.textRange?.startOffset ?: declaration.textRange.startOffset)
     return Location(file.toURI().toString().normalizeUri(), Range(start, start))
 }
 
-/**
- * The names [reference] is qualified with, outermost first (`Arrangement` in `Arrangement.Horizontal`, as a type or an
- * expression), or null if it isn't qualified by plain names.
- */
 private fun qualifiersOf(reference: KtSimpleNameExpression): List<String>? {
     (reference.parent as? KtUserType)?.takeIf { it.referenceExpression == reference }?.let { type ->
         val qualifiers = generateSequence(type.qualifier) { it.qualifier }.map { it.referencedName }.toList()
@@ -168,15 +137,14 @@ private fun namesOf(expression: KtExpression?): List<String>? = when (expression
     else -> null
 }
 
-/** The parameter or local variable [name] that [reference] sees: the innermost scope's, declared before it. */
 private fun localDeclaration(reference: KtSimpleNameExpression, name: String): KtNamedDeclaration? {
     for (scope in generateSequence(reference.parent) { it.parent }) {
         when (scope) {
             is KtBlockExpression -> scope.statements.filterIsInstance<KtNamedDeclaration>()
                 .lastOrNull { it.name == name && it.textRange.endOffset <= reference.textRange.startOffset }?.let { return it }
-            // Lambdas too (`{ index -> … }`).
+
             is KtFunction -> scope.valueParameters.firstOrNull { it.name == name }?.let { return it }
-            // A constructor's parameters, `val`s included, throughout the class.
+
             is KtClass -> scope.primaryConstructorParameters.firstOrNull { it.name == name }?.let { return it }
             is KtFile -> return null
         }
@@ -186,7 +154,6 @@ private fun localDeclaration(reference: KtSimpleNameExpression, name: String): K
 
 private val DEFAULT_PACKAGES = listOf("kotlin", "kotlin.collections", "kotlin.coroutines", "kotlin.ranges", "kotlin.text", "kotlin.jvm")
 
-/** A declaration named [name] in this file, preferring the classes around the reference, innermost first. */
 private fun sameFileDeclaration(ktFile: KtFile, reference: KtSimpleNameExpression, name: String): KtNamedDeclaration? {
     val declarations = ktFile.collectDescendantsOfType<KtNamedDeclaration> { it.name == name && it !is KtParameter }
     if (declarations.isEmpty()) return null
@@ -194,7 +161,7 @@ private fun sameFileDeclaration(ktFile: KtFile, reference: KtSimpleNameExpressio
     for (owner in enclosing) {
         declarations.firstOrNull { it.parentOfType<KtClassOrObject>() == owner || it == owner }?.let { return it }
     }
-    // Parameters and locals of the enclosing function come before members elsewhere in the file.
+
     return declarations.firstOrNull { it.parentOfType<KtClassOrObject>() == null } ?: declarations.first()
 }
 

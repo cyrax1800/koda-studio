@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Koda Studio contributors
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp
 
 import org.eclipse.lsp4j.*
@@ -23,14 +13,13 @@ import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 
-/** Kotlin and Java files created or deleted outside the editor (`didChangeWatchedFiles`) are seen without a restart. */
 class FilesFromDisk {
     private val stdlibJar: File? = File(System.getProperty("user.home"), ".gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib")
         .walkTopDown().firstOrNull { it.name.matches(Regex("kotlin-stdlib-2\\.[0-9.]+\\.jar")) }
 
     @Test
     fun `new and deleted files are picked up`() {
-        val stdlib = stdlibJar ?: return // nothing to test without the jar in the Gradle cache
+        val stdlib = stdlibJar ?: return
         val root = Files.createTempDirectory("disk").toFile()
         val app = File(root, "app/demo").apply { mkdirs() }
         val user = File(app, "A.kt").apply { writeText("package demo\n\nfun a(): Int = b() + J().value()\n") }
@@ -60,7 +49,7 @@ class FilesFromDisk {
         }).join()
         server.initialized(InitializedParams())
         try {
-            fun errors() = diagnostics.last { it.uri.endsWith("/A.kt") }.diagnostics.filter { it.severity == DiagnosticSeverity.Error }.map { it.message }
+            fun errors() = diagnostics.last { it.uri.endsWith("/A.kt") }.diagnostics.filter { it.severity == DiagnosticSeverity.Error }.map { it.message.left }
             fun changed(vararg files: Pair<File, FileChangeType>) = diagnostics.reportAfter("/A.kt") {
                 server.didChangeWatchedFiles(DidChangeWatchedFilesParams(files.map { (file, type) -> FileEvent("file://${file.absolutePath}", type) }))
             }

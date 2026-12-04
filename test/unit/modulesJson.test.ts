@@ -16,8 +16,6 @@ function module(modules: SerializedModule[], id: string): SerializedModule {
   return found;
 }
 
-// Keys `SerializedModule` in lsp/app/src/main/kotlin/org/kotlinlsp/analysis/modules/Serialization.kt declares.
-// The fields of the server's `SerializedModule`, read from its source so the two can't drift apart.
 const SERVER_KEYS = [
   .../data class SerializedModule\(([\s\S]*?)\n\)/
     .exec(readFileSync(path.join(__dirname, '../../lsp/app/src/main/kotlin/org/kotlinlsp/analysis/modules/Serialization.kt'), 'utf8'))![1]!
@@ -93,7 +91,7 @@ describe('toModulesJson', () => {
 
   it('counts libraries whose jars were deleted from the Gradle cache', () => {
     expect(convert().missingLibraries).toBe(0);
-    // A Gradle upgrade deletes the old version's transformed AAR jars.
+
     const { modules, missingLibraries, warnings } = convert([`${GRADLE_HOME}/caches/transforms/aa/transformed/core-1.16.0-api.jar`]);
     expect(missingLibraries).toBe(1);
     expect(modules.map((m) => m.id)).not.toContain('Gradle: androidx.core:core:1.16.0');
@@ -152,5 +150,66 @@ describe('toModulesJson', () => {
       isSource: false,
       isJdk: true,
     });
+  });
+
+  it('gives distinct ids when the same library coordinate has different jars', () => {
+    const model = demoModel();
+    const altJar = `${GRADLE_HOME}/caches/transforms/bb/transformed/core-1.16.0-alt.jar`;
+    model.projects[2]!.extras!.components!.main!.libraries = [
+      {
+        id: 'androidx.core:core:1.16.0',
+        group: 'androidx.core',
+        module: 'core',
+        version: '1.16.0',
+        files: [altJar],
+        artifactType: 'android-classes-jar',
+      },
+    ];
+    const { modules } = toModulesJson(model, { librarySources: 'cached', gradleUserHome: GRADLE_HOME, fs: fakeFs(model) });
+    expect(module(modules, 'Gradle: androidx.core:core:1.16.0').contentRoots).toEqual([
+      `${GRADLE_HOME}/caches/transforms/aa/transformed/core-1.16.0-api.jar`,
+    ]);
+    expect(module(modules, 'Gradle: androidx.core:core:1.16.0 (2)').contentRoots).toEqual([altJar]);
+  });
+
+  it('preserves and merges sourceRoots when deduplicating libraries with identical jars', () => {
+    const model = demoModel();
+    const sharedJar = `${GRADLE_HOME}/caches/modules-2/files-2.1/com.squareup.okhttp3/okhttp/4.12.0/h1/okhttp-4.12.0.jar`;
+
+    model.projects[1]!.extras!.components!.main!.libraries = [
+      { id: 'com.squareup.okhttp3:okhttp:4.12.0', files: [sharedJar], artifactType: 'jar' },
+    ];
+    model.projects[2]!.extras!.components!.main!.libraries = [
+      {
+        id: 'com.squareup.okhttp3:okhttp:4.12.0',
+        group: 'com.squareup.okhttp3',
+        module: 'okhttp',
+        version: '4.12.0',
+        files: [sharedJar],
+        artifactType: 'jar',
+      },
+    ];
+    const { modules } = toModulesJson(model, { librarySources: 'cached', gradleUserHome: GRADLE_HOME, fs: fakeFs(model) });
+    expect(modules.filter((m) => m.id === 'Gradle: com.squareup.okhttp3:okhttp:4.12.0')).toHaveLength(1);
+    expect(module(modules, 'Gradle: com.squareup.okhttp3:okhttp:4.12.0').sourceRoots).toEqual([
+      `${GRADLE_HOME}/caches/modules-2/files-2.1/com.squareup.okhttp3/okhttp/4.12.0/h9/okhttp-4.12.0-sources.jar`,
+    ]);
+  });
+
+  it('memoizes fs.exists calls per path across modules', () => {
+    const model = demoModel();
+    const baseFs = fakeFs(model);
+    const counts = new Map<string, number>();
+    const trackedFs = {
+      ...baseFs,
+      exists: (p: string) => {
+        counts.set(p, (counts.get(p) ?? 0) + 1);
+        return baseFs.exists(p);
+      },
+    };
+    toModulesJson(model, { librarySources: 'cached', gradleUserHome: GRADLE_HOME, fs: trackedFs });
+    for (const [p, count] of counts) {
+      expect(count, `exists(${p}) called ${count} times`).toBe(1);
+    }
   });
 });

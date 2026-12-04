@@ -1,65 +1,47 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- * Modified 2026 by Koda Studio contributors.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.actions
 
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.vfs.VirtualFileManager
-import org.kotlinlsp.common.read
-import java.util.concurrent.CancellationException
-import com.intellij.openapi.util.text.StringUtil
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiJavaCodeReferenceElement
 import com.intellij.psi.PsiJavaFile
 import com.intellij.psi.PsiMethod
-import com.intellij.psi.util.PsiTreeUtil
-import org.eclipse.lsp4j.Range
-import org.jetbrains.kotlin.asJava.elements.KtLightElement
 import com.intellij.psi.PsiNameIdentifierOwner
-import org.jetbrains.kotlin.kdoc.psi.impl.KDocName
-import org.jetbrains.kotlin.psi.KtSimpleNameExpression
+import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.psi.util.parentOfType
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
 import org.eclipse.lsp4j.Location
 import org.eclipse.lsp4j.Position
 import org.jetbrains.kotlin.analysis.api.analyze
+import org.jetbrains.kotlin.analysis.api.symbols.KaConstructorSymbol
 import org.jetbrains.kotlin.analysis.api.symbols.KaDeclarationSymbol
+import org.jetbrains.kotlin.analysis.api.symbols.name
 import org.jetbrains.kotlin.analysis.api.symbols.pointers.KaSymbolPointer
+import org.jetbrains.kotlin.asJava.elements.KtLightElement
 import org.jetbrains.kotlin.idea.references.mainReference
+import org.jetbrains.kotlin.kdoc.psi.impl.KDocName
 import org.jetbrains.kotlin.psi.KtDeclaration
 import org.jetbrains.kotlin.psi.KtElement
 import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtReferenceExpression
+import org.jetbrains.kotlin.psi.KtSimpleNameExpression
 import org.jetbrains.kotlin.psi.psiUtil.collectDescendantsOfType
+import org.kotlinlsp.common.CustomDispatcher
+import org.kotlinlsp.common.isCancellation
+import org.kotlinlsp.common.normalizeUri
+import org.kotlinlsp.common.read
 import org.kotlinlsp.common.toLspRange
 import org.kotlinlsp.common.toOffset
 import org.kotlinlsp.index.Index
-import org.kotlinlsp.index.db.Declaration
-import org.kotlinlsp.index.db.adapters.prefixSearch
-import kotlinx.coroutines.*
-import org.kotlinlsp.common.normalizeUri
-import org.kotlinlsp.common.CustomDispatcher
 import java.util.concurrent.ConcurrentLinkedQueue
 
 private data class SymbolData(
     val pointer: KaSymbolPointer<KaDeclarationSymbol>,
     val name: String,
-    /** The declaration's source, to recognise it in Java files; null for library declarations. */
     val psi: PsiElement?,
 )
 
-/**
- * Usages of the declaration at [position]. Each file is analysed under its own read lock, so edits (which need the
- * write lock) get in between files instead of waiting for the whole search; [checkCanceled] stops it between files
- * once the client has cancelled it, e.g. a CodeLens for code that has scrolled away.
- */
 fun findReferencesAction(
     project: Project,
     ktFile: KtFile,
@@ -68,24 +50,22 @@ fun findReferencesAction(
     includeDeclaration: Boolean = true,
     checkCanceled: () -> Unit = {},
 ): List<Location>? {
-    // Get the symbol at the current position and create a pointer for efficient comparison
     val targetData = project.read {
         val offset = position.toOffset(ktFile)
         val ktElement = ktFile.findElementAt(offset)?.parentOfType<KtElement>() ?: return@read null
         analyze(ktElement) {
-        val symbol = when (ktElement) {
-            is KtDeclaration -> ktElement.symbol
-            else -> ktElement.mainReference?.resolveToSymbol() as? KaDeclarationSymbol
-        } ?: return@analyze null
+            val symbol = when (ktElement) {
+                is KtDeclaration -> ktElement.symbol
+                else -> ktElement.mainReference?.resolveToSymbol() as? KaDeclarationSymbol
+            } ?: return@analyze null
 
-        val symbolPointer = symbol.createPointer()
-        // Get symbol name for pre-filtering files
-        val symbolName = when (ktElement) {
-            is KtDeclaration -> ktElement.name
-            else -> ktElement.text
-        } ?: return@analyze null
+            val symbolPointer = symbol.createPointer()
+            val symbolName = symbol.name?.asString() ?: when (ktElement) {
+                is KtDeclaration -> ktElement.name
+                else -> ktElement.text
+            } ?: return@analyze null
 
-        SymbolData(symbolPointer, symbolName, symbol.psi)
+            SymbolData(symbolPointer, symbolName, symbol.psi)
         }
     } ?: return null
 
@@ -93,7 +73,6 @@ fun findReferencesAction(
     val targetSymbolName = targetData.name
     val references = ConcurrentLinkedQueue<Location>()
 
-    // Every file that mentions the name, then resolve: declaration files alone miss nearly all usages.
     val filesToSearch = project.read { index.sourceFilesMentioning(targetSymbolName) }
 
     runBlocking {
@@ -101,26 +80,24 @@ fun findReferencesAction(
             async(CustomDispatcher.cpu) {
                 try {
                     checkCanceled()
-                    val fileReferences = project.read { findReferencesInFile(file, targetSymbolPointer, targetSymbolName, includeDeclaration) }
+                    val fileReferences = project.read {
+                        findReferencesInFile(file, targetSymbolPointer, targetSymbolName, includeDeclaration)
+                    }
                     references.addAll(fileReferences)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    // Silently ignore resolution errors for robustness
+                } catch (e: Throwable) {
+                    if (isCancellation(e)) throw e
                 }
             }
         }.awaitAll()
     }
-    // Java code using it: hand-written, or generated by Hilt, Dagger or Room (as Android Studio counts them).
+
     targetData.psi?.let { target ->
         for (javaFile in project.read { index.javaFilesMentioning(targetSymbolName) }) {
             checkCanceled()
             try {
                 references.addAll(project.read { findJavaReferences(javaFile, target, targetSymbolName) })
             } catch (e: Throwable) {
-                // A Java file that doesn't resolve shouldn't fail the whole search. IntelliJ reports invalid PSI as an
-                // AssertionError, which an `Exception` catch let through.
-                if (org.kotlinlsp.common.isCancellation(e)) throw e
+                if (isCancellation(e)) throw e
             }
         }
     }
@@ -128,9 +105,6 @@ fun findReferencesAction(
     return references.toList().ifEmpty { null }
 }
 
-/**
- * Get list of files to search, pre-filtered by symbol name
- */
 private fun findReferencesInFile(
     ktFile: KtFile,
     targetSymbolPointer: KaSymbolPointer<KaDeclarationSymbol>,
@@ -138,25 +112,22 @@ private fun findReferencesInFile(
     includeDeclaration: Boolean,
 ): List<Location> {
     val references = mutableListOf<Location>()
-    
+
     analyze(ktFile) {
         val targetSymbol = targetSymbolPointer.restoreSymbol() ?: return@analyze
-        // Only references spelled like the target (or an import alias of it) can be uses, so only those are resolved:
-        // resolving every reference made a search for a type used in 440 files take two minutes. Operator conventions
-        // (`a + b` calls `plus`, `a[i]` calls `get`) are used without their name, so for those everything is resolved.
         val names = setOf(targetName) + ktFile.importDirectives
             .filter { it.importedFqName?.shortName()?.asString() == targetName }
             .mapNotNull { it.aliasName }
-        val operator = targetName in OPERATOR_NAMES || Regex("component[0-9]+").matches(targetName)
-        // Code references, and KDoc links such as `[Pokemon]`.
-        val referenceExpressions: List<KtElement> = (ktFile.collectDescendantsOfType<KtReferenceExpression>() + ktFile.collectDescendantsOfType<KDocName>())
-            .filter { element ->
-                operator || when (element) {
-                    is KtSimpleNameExpression -> element.getReferencedName() in names
-                    is KDocName -> element.getNameText() in names
-                    else -> false
+        val operator = targetName in OPERATOR_NAMES || COMPONENT_REGEX.matches(targetName)
+        val referenceExpressions: List<KtElement> =
+            (ktFile.collectDescendantsOfType<KtReferenceExpression>() + ktFile.collectDescendantsOfType<KDocName>())
+                .filter { element ->
+                    operator || when (element) {
+                        is KtSimpleNameExpression -> element.getReferencedName() in names
+                        is KDocName -> element.getNameText() in names
+                        else -> false
+                    }
                 }
-            }
 
         for (refExpr in referenceExpressions) {
             try {
@@ -166,49 +137,43 @@ private fun findReferencesInFile(
                     else -> null
                 } ?: continue
                 val resolvedSymbol = reference.resolveToSymbol() as? KaDeclarationSymbol
-                // `Pokemon(…)` resolves to the constructor; like Android Studio, count it as a usage of the class.
                 val matches = resolvedSymbol != null && (resolvedSymbol == targetSymbol ||
-                    (resolvedSymbol is org.jetbrains.kotlin.analysis.api.symbols.KaConstructorSymbol && resolvedSymbol.containingSymbol == targetSymbol))
+                    (resolvedSymbol is KaConstructorSymbol && resolvedSymbol.containingSymbol == targetSymbol))
                 if (matches) {
                     references.add(Location().apply {
                         uri = ktFile.virtualFile.url.normalizeUri()
                         range = refExpr.textRange.toLspRange(ktFile)
                     })
                 }
-            } catch (e: Exception) {
-                // Silently ignore resolution errors for individual references
+            } catch (e: Throwable) {
+                if (isCancellation(e)) throw e
             }
         }
-        
-        // The declaration itself, unless the client asked for usages only (`includeDeclaration: false`).
-        val declarations = if (includeDeclaration) ktFile.collectDescendantsOfType<KtDeclaration>() else emptyList()
-        for (decl in declarations) {
-            try {
-                val declSymbol = decl.symbol as? KaDeclarationSymbol
-                if (declSymbol != null && declSymbol == targetSymbol) {
-                    val name = (decl as? PsiNameIdentifierOwner)?.nameIdentifier ?: decl
-                    references.add(Location().apply {
-                        uri = ktFile.virtualFile.url.normalizeUri()
-                        range = name.textRange.toLspRange(ktFile)
-                    })
+
+        if (includeDeclaration) {
+            val declarations = ktFile.collectDescendantsOfType<KtDeclaration>()
+                .filter { it.name == targetName }
+            for (decl in declarations) {
+                try {
+                    val declSymbol = decl.symbol
+                    if (declSymbol == targetSymbol) {
+                        val name = (decl as? PsiNameIdentifierOwner)?.nameIdentifier ?: decl
+                        references.add(Location().apply {
+                            uri = ktFile.virtualFile.url.normalizeUri()
+                            range = name.textRange.toLspRange(ktFile)
+                        })
+                    }
+                } catch (e: Throwable) {
+                    if (isCancellation(e)) throw e
                 }
-            } catch (e: Exception) {
-                // Silently ignore resolution errors for individual declarations
             }
         }
     }
-    
+
     return references
 }
 
-/**
- * References to [target] (a Kotlin declaration) in a Java file, found by resolving each reference with the matching
- * name through Java PSI: Kotlin classes and members appear there as light classes whose origin is the declaration.
- * A constructor call counts as a use of its class, as in Kotlin. Properties used through `getX()`/`setX()` aren't
- * matched, since their Java names differ.
- */
 private fun findJavaReferences(javaFile: PsiJavaFile, target: PsiElement, name: String): List<Location> {
-    val text = javaFile.text
     return PsiTreeUtil.collectElementsOfType(javaFile, PsiJavaCodeReferenceElement::class.java)
         .filter { it.referenceName == name }
         .filter { reference ->
@@ -218,17 +183,15 @@ private fun findJavaReferences(javaFile: PsiJavaFile, target: PsiElement, name: 
         }
         .map { reference ->
             val range = reference.referenceNameElement?.textRange ?: reference.textRange
-            Location(javaFile.virtualFile.url.normalizeUri(), Range(position(text, range.startOffset), position(text, range.endOffset)))
+            Location(javaFile.virtualFile.url.normalizeUri(), range.toLspRange(javaFile))
         }
 }
 
 private fun kotlinOrigin(element: PsiElement): PsiElement? =
     (element as? KtLightElement<*, *>)?.kotlinOrigin ?: element.navigationElement.takeIf { it is KtElement }
 
-private fun position(text: String, offset: Int): Position =
-    StringUtil.offsetToLineColumn(text, offset).let { Position(it.line, it.column) }
+private val COMPONENT_REGEX = Regex("component[0-9]+")
 
-/** Functions called through operator syntax or conventions rather than by name. */
 private val OPERATOR_NAMES = setOf(
     "plus", "minus", "times", "div", "rem", "mod", "rangeTo", "rangeUntil", "contains", "get", "set", "invoke",
     "compareTo", "equals", "inc", "dec", "unaryPlus", "unaryMinus", "not", "plusAssign", "minusAssign", "timesAssign",

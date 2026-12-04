@@ -7,8 +7,7 @@ licensed under the Apache License 2.0. That project is itself a fork of
 [amgdev9/kotlin-lsp](https://github.com/amgdev9/kotlin-lsp), licensed under the MIT License. Its
 license text is in `lsp/licenses/amgdev9-kotlin-lsp_LICENSE.txt`.
 
-Koda Studio modified the server. Changed files say "Modified 2026 by Koda Studio contributors"
-in their header, and `git log -- lsp` lists every change.
+Koda Studio modified the server. Run `git log -- lsp` to inspect every change.
 
 The server bundles the Kotlin compiler and Analysis API, IntelliJ Platform modules, LSP4J, RocksDB
 and other libraries. Their licenses and notices are in `lsp/NOTICE` and `lsp/licenses/`, and they
@@ -16,7 +15,7 @@ ship in `server/kotlin-lsp/license/`.
 
 `server/kotlin-lsp/plugins/` holds the IDE builds of the Kotlin compiler plugins for Compose,
 kotlinx-serialization and Parcelize (`compose-compiler-plugin-for-ide`,
-`kotlinx-serialization-compiler-plugin-for-ide`, `parcelize-compiler-plugin-for-ide`), version 2.4.20,
+`kotlinx-serialization-compiler-plugin-for-ide`, `parcelize-compiler-plugin-for-ide`), version 2.5.0,
 Copyright JetBrains s.r.o. and Kotlin Programming Language contributors, licensed under the Apache
 License 2.0. They are used unmodified.
 

@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Koda Studio contributors
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.actions.codeaction.providers
 
 import com.intellij.psi.util.parentOfType
@@ -36,16 +26,8 @@ import org.kotlinlsp.actions.codeaction.CodeActionContext
 import org.kotlinlsp.actions.codeaction.CodeActionFactory
 import org.kotlinlsp.common.toOffset
 
-/**
- * Implement Members (Cmd+. on a class or `object : LifecycleEventObserver { }` that doesn't implement everything): the
- * abstract members still missing, with their full signatures (real parameter names, also for Java libraries) and
- * `TODO("Not yet implemented")` bodies, plus the imports they need. Offered for all members at once and for each.
- */
 class ImplementMembersFactory : CodeActionFactory() {
-    /**
-     * The client asks for code actions on every cursor move: members are only worked out on a "not implemented" error,
-     * or with the cursor in the header (`object : LifecycleEventObserver`, `class Foo : Bar()`), not anywhere in a body.
-     */
+
     override fun isApplicable(context: CodeActionContext): Boolean {
         val owner = ownerAt(context) ?: return false
         if (context.diagnostics.any { it.code?.left?.contains("NOT_IMPLEMENTED") == true }) return true
@@ -74,7 +56,6 @@ class ImplementMembersFactory : CodeActionFactory() {
         return element.parentOfType<KtClassOrObject>(withSelf = true)
     }
 
-    /** Abstract members inherited and not implemented, in a class that must implement them (not abstract, not an interface). */
     private fun KaSession.missingMembers(owner: KtClassOrObject): List<KaCallableSymbol> {
         val symbol = owner.classSymbol as? KaClassSymbol ?: return emptyList()
         if (symbol.classKind == KaClassKind.INTERFACE || symbol.modality == KaSymbolModality.ABSTRACT || symbol.modality == KaSymbolModality.SEALED) return emptyList()
@@ -103,14 +84,14 @@ class ImplementMembersFactory : CodeActionFactory() {
         val body = owner.body
         val rBrace = body?.rBrace
         if (body != null && rBrace != null) {
-            // From the last thing in the body (or the `{`) to the `}`: the members on their own lines, `}` back in place.
+
             val lastContent = (rBrace.prevSibling?.let { generateSequence(it) { s -> s.prevSibling } }
                 ?.firstOrNull { it.text.isNotBlank() })
             val start = lastContent?.textRange?.endOffset ?: body.textRange.startOffset + 1
             val separator = if (lastContent != null && lastContent != body.lBrace) "\n\n" else "\n"
             edits += TextEdit(range(text, start, rBrace.textRange.startOffset), "$separator$stubs\n$ownerIndent")
         } else {
-            // `object : Runnable` without a body; the declaration can take in the blank lines after it.
+
             var end = owner.textRange.endOffset
             while (end > owner.textRange.startOffset && text[end - 1].isWhitespace()) end--
             edits += TextEdit(range(text, end, end), " {\n$stubs\n$ownerIndent}")
@@ -155,7 +136,6 @@ class ImplementMembersFactory : CodeActionFactory() {
         return text.substring(lineStart).takeWhile { it == ' ' || it == '\t' }
     }
 
-    /** The file's indentation step: tabs, or the smallest indent of an indented line (pokedex uses 2, most 4). */
     private fun indentUnit(text: String): String {
         val indents = text.lineSequence().filter { it.isNotBlank() }.map { line -> line.takeWhile { it == ' ' || it == '\t' } }
             .filter { it.isNotEmpty() }.take(200).toList()
@@ -171,4 +151,3 @@ class ImplementMembersFactory : CodeActionFactory() {
         return Position(line, offset - (text.lastIndexOf('\n', offset - 1) + 1))
     }
 }
-

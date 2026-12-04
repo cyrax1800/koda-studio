@@ -1,14 +1,3 @@
-/*
- * Copyright 2026  Kumarapu Hemram
- * Modified 2026 by Koda Studio contributors.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.analysis.registration
 
 import com.intellij.codeInsight.ExternalAnnotationsManager
@@ -43,9 +32,9 @@ import org.jetbrains.kotlin.analysis.api.platform.permissions.KotlinAnalysisPerm
 import org.jetbrains.kotlin.analysis.api.platform.projectStructure.KotlinModuleDependentsProvider
 import org.jetbrains.kotlin.analysis.api.platform.projectStructure.KotlinProjectStructureProvider
 import org.jetbrains.kotlin.analysis.api.resolve.extensions.KaResolveExtensionProvider
-import org.jetbrains.kotlin.analysis.api.symbols.AdditionalKDocResolutionProvider
+import org.jetbrains.kotlin.analysis.api.symbols.KaAdditionalKDocResolutionProvider
 import org.jetbrains.kotlin.analysis.decompiler.psi.BuiltinsVirtualFileProvider
-import org.jetbrains.kotlin.analysis.decompiler.psi.BuiltinsVirtualFileProviderCliImpl
+import org.jetbrains.kotlin.analysis.api.standalone.base.projectStructure.BuiltinsVirtualFileProviderCliImpl
 import org.jetbrains.kotlin.analysis.decompiler.stub.file.ClsKotlinBinaryClassCache
 import org.jetbrains.kotlin.analysis.decompiler.stub.file.DummyFileAttributeService
 import org.jetbrains.kotlin.analysis.decompiler.stub.file.FileAttributeService
@@ -60,7 +49,6 @@ import org.kotlinlsp.analysis.services.*
 fun Registrar.lspPlatform() {
     analysisApiFir()
 
-    // These are defined in standalone platform xml
     project.registerService(
         KotlinDirectInheritorsProvider::class.java,
         DirectInheritorsProvider::class.java
@@ -70,10 +58,9 @@ fun Registrar.lspPlatform() {
         BuiltinsVirtualFileProviderCliImpl::class.java
     )
 
-    // These are our platform services
     appExtensionPoint(
-        AdditionalKDocResolutionProvider.EP_NAME.toString(),
-        AdditionalKDocResolutionProvider::class.java
+        KaAdditionalKDocResolutionProvider.EP_NAME.toString(),
+        KaAdditionalKDocResolutionProvider::class.java
     )
     appExtensionPoint(
         ClassTypePointerFactory.EP_NAME.toString(),
@@ -116,7 +103,7 @@ fun Registrar.lspPlatform() {
         registerService(KotlinPackageProviderFactory::class.java, PackageProviderFactory::class.java)
         registerService(KotlinPackageProviderMerger::class.java, PackageProviderMerger::class.java)
         registerService(KotlinPackagePartProviderFactory::class.java, PackagePartProviderFactory::class.java)
-        // Java lookups of Kotlin library classes build light classes from their Java stubs; not in the plugin descriptors.
+
         registerService(org.jetbrains.kotlin.analysis.decompiled.light.classes.ClsJavaStubByVirtualFileCache::class.java)
         registerService(KotlinStubBuilder::class.java, KotlinStubBuilder(project))
         registerService(JavaStubBuilder::class.java, JavaStubBuilder(project))
@@ -126,6 +113,37 @@ fun Registrar.lspPlatform() {
         registerService(KotlinAnalysisPermissionOptions::class.java, AnalysisPermissionOptions::class.java)
         registerService(ClsKotlinBinaryClassCache::class.java)
         registerService(BinaryFileTypeDecompilers::class.java, BinaryFileTypeDecompilers::class.java)
+        if (getService(com.intellij.util.concurrency.TransferredWriteActionService::class.java) == null) {
+            registerService(
+                com.intellij.util.concurrency.TransferredWriteActionService::class.java,
+                object : com.intellij.util.concurrency.TransferredWriteActionService {
+                    override fun runOnEdtWithTransferredWriteActionAndWait(action: Runnable) {
+                        action.run()
+                    }
+                }
+            )
+        }
+        val converters = com.intellij.platform.syntax.psi.ElementTypeConverters.instance
+        val existingConverters = converters.allForLanguage(com.intellij.lang.java.JavaLanguage.INSTANCE)
+        if (existingConverters.none { it is com.intellij.platform.syntax.psi.CommonElementTypeConverterFactory }) {
+            converters.addExplicitExtension(
+                com.intellij.lang.java.JavaLanguage.INSTANCE,
+                com.intellij.platform.syntax.psi.CommonElementTypeConverterFactory()
+            )
+        }
+        if (existingConverters.none { it is com.intellij.lang.java.syntax.JavaElementTypeConverterExtension }) {
+            converters.addExplicitExtension(
+                com.intellij.lang.java.JavaLanguage.INSTANCE,
+                com.intellij.lang.java.syntax.JavaElementTypeConverterExtension()
+            )
+        }
+        val syntaxDefs = com.intellij.platform.syntax.psi.LanguageSyntaxDefinitions.INSTANCE
+        if (syntaxDefs.allForLanguage(com.intellij.lang.java.JavaLanguage.INSTANCE).isEmpty()) {
+            syntaxDefs.addExplicitExtension(
+                com.intellij.lang.java.JavaLanguage.INSTANCE,
+                com.intellij.java.frontback.psi.impl.syntax.JavaSyntaxDefinitionExtension()
+            )
+        }
     }
 }
 

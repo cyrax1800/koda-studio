@@ -1,4 +1,3 @@
-// Runs koda-sync (sidecar/) and turns its JSON event lines into callbacks.
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -14,9 +13,9 @@ export interface SyncRequest {
   generate: GenerateSources;
   gradleArguments: string[];
   java: JavaRuntime;
-  /** Stop the Gradle daemon the sync started when it's done, freeing its memory for indexing. */
+
   stopDaemon?: boolean;
-  /** Download the `-sources.jar` of every library into the Gradle cache, for go to definition. */
+
   downloadSources?: boolean;
 }
 
@@ -62,7 +61,6 @@ export function syncArguments(request: SyncRequest): string[] {
   ];
 }
 
-/** Parses one stdout line. Anything that isn't an event (shouldn't happen) is reported as output. */
 export function parseEvent(line: string): SyncEvent | undefined {
   if (!line.startsWith('{')) return undefined;
   try {
@@ -74,6 +72,7 @@ export function parseEvent(line: string): SyncEvent | undefined {
 }
 
 export function runSync(request: SyncRequest, listener: SyncListener, signal: AbortSignal): Promise<string> {
+  if (signal.aborted) return Promise.reject(new SyncCancelled());
   return new Promise((resolve, reject) => {
     const child = spawn(request.java.java, syncArguments(request), {
       cwd: request.projectDir,
@@ -83,15 +82,18 @@ export function runSync(request: SyncRequest, listener: SyncListener, signal: Ab
     let modelPath: string | undefined;
     let error: string | undefined;
     let cancelled = false;
+    let settled = false;
+    let killTimer: NodeJS.Timeout | undefined;
     const onAbort = () => {
       cancelled = true;
-      // SIGTERM runs the sidecar's shutdown hook, which cancels the Gradle build.
       child.kill('SIGTERM');
-      setTimeout(() => child.kill('SIGKILL'), 15_000).unref();
+      killTimer = setTimeout(() => child.kill('SIGKILL'), 15_000);
+      killTimer.unref();
     };
     signal.addEventListener('abort', onAbort, { once: true });
 
-    readline.createInterface({ input: child.stdout }).on('line', (line) => {
+    const stdoutRl = readline.createInterface({ input: child.stdout });
+    stdoutRl.on('line', (line) => {
       const event = parseEvent(line);
       if (!event) {
         listener.output(line);
@@ -116,11 +118,29 @@ export function runSync(request: SyncRequest, listener: SyncListener, signal: Ab
           break;
       }
     });
-    readline.createInterface({ input: child.stderr }).on('line', (line) => listener.output(line));
+    const stderrRl = readline.createInterface({ input: child.stderr });
+    stderrRl.on('line', (line) => listener.output(line));
 
-    child.on('error', (e) => reject(new Error(`Could not start ${request.java.java}: ${e.message}`)));
-    child.on('close', (code) => {
+    const cleanup = () => {
       signal.removeEventListener('abort', onAbort);
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+      stdoutRl.close();
+      stderrRl.close();
+    };
+
+    child.on('error', (e) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(`Could not start ${request.java.java}: ${e.message}`));
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       if (cancelled) reject(new SyncCancelled());
       else if (code === 0 && modelPath) resolve(modelPath);
       else reject(new Error(error ?? `Sync exited with code ${code}`));

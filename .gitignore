@@ -1,7 +1,10 @@
+.DS_Store
 node_modules/
 dist/
 *.vsix
 server/*.jar
+server/koda-lsp
+server/koda-lsp.exe
 sidecar/.gradle/
 sidecar/.kotlin/
 sidecar/build/

@@ -1,13 +1,3 @@
-/*
- * Copyright 2026  Koda Studio contributors
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- */
-
 package org.kotlinlsp.actions.compose
 
 import com.intellij.openapi.util.TextRange
@@ -25,14 +15,12 @@ import org.jetbrains.kotlin.psi.KtParameter
 import org.kotlinlsp.common.toLspRange
 import org.kotlinlsp.common.toOffset
 
-/** Shown in the editor as the analyzer reports it. */
 private fun label(kind: StabilityKind) = when (kind) {
     StabilityKind.STABLE -> "stable"
     StabilityKind.RUNTIME -> "runtime"
     StabilityKind.UNSTABLE -> "unstable"
 }
 
-/** A warning on each unstable parameter of a restartable composable: it is why the composable can't skip. */
 fun KaSession.unstableParameterWarnings(ktFile: KtFile): List<Diagnostic> =
     composablesIn(ktFile).filter { it.restartable }.flatMap { composable ->
         composable.parameters.filter { it.second.kind == StabilityKind.UNSTABLE }.map { (parameter, stability) ->
@@ -47,7 +35,6 @@ fun KaSession.unstableParameterWarnings(ktFile: KtFile): List<Diagnostic> =
         }
     }
 
-/** `stable`, `runtime` or `unstable` after each parameter of the composables in [range], with the reason on hover. */
 fun KaSession.stabilityInlayHints(ktFile: KtFile, range: Range): List<InlayHint> {
     val visible = TextRange(range.start.toOffset(ktFile), range.end.toOffset(ktFile))
     return composablesIn(ktFile)
@@ -63,7 +50,6 @@ fun KaSession.stabilityInlayHints(ktFile: KtFile, range: Range): List<InlayHint>
         }
 }
 
-/** Markdown added to the hover of a composable function or one of its parameters. */
 fun KaSession.stabilityHover(target: Any?): String? = when (target) {
     is KtNamedFunction -> composableStability(target)?.let { composable ->
         buildString {
